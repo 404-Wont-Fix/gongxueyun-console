@@ -7,6 +7,8 @@ Design notes (deliberately different from most public scripts):
 * mutating calls return the parsed response instead of raising, because
   ``msg`` 302/303/304 are *states* the caller must handle;
 * no automatic retry of any write; a blind retry can double-submit attendance;
+* read calls tolerate transient transport failures (proxy rotation, TLS EOF)
+  with a bounded backoff — writes never do;
 * no ``Authorization`` header is invented for endpoints that do not carry one
   (login captcha), and the click captcha carries it explicitly.
 """
@@ -48,6 +50,24 @@ from .models import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Reads only: retrying these cannot duplicate anything. Writes (attendance save,
+# report save/update, login, captcha checks) keep failing fast by design.
+RETRYABLE_PATHS = {
+    C.PLAN_BY_STU_V3,
+    C.PLAN_BY_STU_V4,
+    C.PLAN_INFO_V2,
+    C.JOB_BY_STU_V4,
+    C.ATTENDANCE_LIST,
+    C.ATTENDANCE_LIST_TEACHER,
+    C.REPORT_LIST,
+    C.REPORT_INFO,
+    C.REPORT_WEEKS,
+    C.ALIPAY_QUERY,
+    C.CAPTCHA_GET,
+}
+_RETRY_ATTEMPTS = 3
+_RETRY_BACKOFF = (0.6, 1.5)
 
 
 class SupportsPost(Protocol):  # pragma: no cover - structural typing only
@@ -208,10 +228,25 @@ class GxyClient:
         if with_t:
             body["t"] = aes_encrypt(str(int(time.time() * 1000)))
         url = f"{self.base_url}/{path.lstrip('/')}"
-        try:
-            response = self._http.post(url, json=body, headers=headers, timeout=self.timeout)
-        except requests.RequestException as exc:
-            raise GxyTransportError(f"网络请求失败: {type(exc).__name__}") from exc
+        attempts = _RETRY_ATTEMPTS if path in RETRYABLE_PATHS else 1
+        response = None
+        for attempt in range(attempts):
+            try:
+                response = self._http.post(url, json=body, headers=headers, timeout=self.timeout)
+                break
+            except requests.RequestException as exc:
+                # Transient transport failure with no response: safe to retry a
+                # read (proxy rotation drops Keep-Alive pools mid-flight).
+                if attempt + 1 >= attempts:
+                    raise GxyTransportError(f"网络请求失败: {type(exc).__name__}") from exc
+                delay = _RETRY_BACKOFF[min(attempt, len(_RETRY_BACKOFF) - 1)]
+                logger.info(
+                    "transient transport error on read %s (%s), retry %.1fs",
+                    path, type(exc).__name__, delay,
+                )
+                time.sleep(delay)
+        if response is None:  # pragma: no cover - loop always assigns or raises
+            raise GxyTransportError("网络请求失败: no response")
 
         status = int(getattr(response, "status_code", 0) or 0)
         text = getattr(response, "text", "") or ""

@@ -51,8 +51,10 @@ const form = reactive({
   auto_reports: false,
   morning_enabled: true,
   morning_time: '08:30',
+  morning_backup_time: '',
   evening_enabled: true,
   evening_time: '18:00',
+  evening_backup_time: '',
   weekdays: ['1', '2', '3', '4', '5', '6', '7'] as string[],
   calendar_enabled: true,
   report_time: '18:30',
@@ -101,8 +103,10 @@ function resetForm() {
     auto_reports: false,
     morning_enabled: true,
     morning_time: '08:30',
+    morning_backup_time: '',
     evening_enabled: true,
     evening_time: '18:00',
+    evening_backup_time: '',
     weekdays: ['1', '2', '3', '4', '5', '6', '7'],
     calendar_enabled: true,
     report_time: '18:30',
@@ -160,8 +164,10 @@ function openEdit(account: Account) {
     auto_reports: account.auto_reports,
     morning_enabled: account.morning_enabled,
     morning_time: account.morning_time,
+    morning_backup_time: account.morning_backup_time || '',
     evening_enabled: account.evening_enabled,
     evening_time: account.evening_time,
+    evening_backup_time: account.evening_backup_time || '',
     weekdays: (account.weekdays || '1,2,3,4,5,6,7').split(',').filter(Boolean),
     calendar_enabled: account.calendar_enabled,
     report_time: account.report_time,
@@ -279,8 +285,10 @@ async function save() {
       },
       morning_enabled: form.morning_enabled,
       morning_time: form.morning_time,
+      morning_backup_time: form.morning_backup_time,
       evening_enabled: form.evening_enabled,
       evening_time: form.evening_time,
+      evening_backup_time: form.evening_backup_time,
       weekdays: form.weekdays.length ? form.weekdays.join(',') : '1,2,3,4,5,6,7',
       calendar_enabled: form.calendar_enabled,
       report_time: form.report_time,
@@ -587,6 +595,14 @@ onMounted(load)
               <button class="switch" :class="{ on: form.evening_enabled }" @click="form.evening_enabled = !form.evening_enabled" />
               <input v-model="form.evening_time" class="input" type="time" :disabled="!form.evening_enabled" />
             </div>
+          </div>
+          <div class="field">
+            <label>上班兜底时间（留空关闭）</label>
+            <input v-model="form.morning_backup_time" class="input" type="time" placeholder="如 11:13" />
+          </div>
+          <div class="field">
+            <label>下班兜底时间（留空关闭）</label>
+            <input v-model="form.evening_backup_time" class="input" type="time" placeholder="如 19:23" />
           </div>
           <div class="field span-2">
             <label>普通日期执行星期（全不选视为每天）</label>

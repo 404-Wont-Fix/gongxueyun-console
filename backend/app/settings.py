@@ -58,6 +58,11 @@ class Settings:
     gxy_build_number: str
     gxy_code_version: str
     gxy_timeout_seconds: float
+    gxy_proxy_url: str
+    gxy_proxy_api_url: str
+    gxy_proxy_probe: bool
+    session_soft_ttl_seconds: int
+    public_base_url: str
     captcha_model_dir: Path | None
     captcha_model_auto_download: bool
     geocode_provider: str
@@ -101,6 +106,11 @@ def _load() -> Settings:
         gxy_build_number=_env("GXY_BUILD_NUMBER", "50291"),
         gxy_code_version=_env("GXY_CODE_VERSION", "292"),
         gxy_timeout_seconds=_env_float("GXY_TIMEOUT_SECONDS", 15.0),
+        gxy_proxy_url=_env("GXY_PROXY_URL"),
+        gxy_proxy_api_url=_env("GXY_PROXY_API_URL"),
+        gxy_proxy_probe=_env_bool("GXY_PROXY_PROBE", True),
+        session_soft_ttl_seconds=_env_int("SESSION_SOFT_TTL_SECONDS", 43200),
+        public_base_url=_env("PUBLIC_BASE_URL").rstrip("/"),
         captcha_model_dir=Path(model_dir).expanduser() if model_dir else None,
         captcha_model_auto_download=_env_bool("CAPTCHA_MODEL_AUTO_DOWNLOAD", False),
         geocode_provider=_env("GEOCODE_PROVIDER", "amap").lower(),
@@ -118,6 +128,15 @@ def _load() -> Settings:
             "pushplus": _env("NOTIFY_PUSHPLUS_TOKEN"),
             "serverchan": _env("NOTIFY_SERVERCHAN_KEY"),
             "ntfy": _env("NOTIFY_NTFY_URL"),
+            # SMTP 邮件（兼容 lele 风格的 SMTP_* 环境变量名）
+            "smtp_user": _env("NOTIFY_SMTP_USER") or _env("SMTP_USER"),
+            "smtp_password": _env("NOTIFY_SMTP_PASSWORD") or _env("SMTP_PASSWORD"),
+            "smtp_recipient": _env("NOTIFY_SMTP_RECIPIENT") or _env("SMTP_RECIPIENT"),
+            "smtp_server": _env("NOTIFY_SMTP_SERVER") or _env("SMTP_SERVER", "smtp.gmail.com"),
+            "smtp_port": _env("NOTIFY_SMTP_PORT") or _env("SMTP_PORT", "465"),
+            # GitHub Issue 通知通道（复用 Actions/本机的 GITHUB_TOKEN）
+            "github_token": _env("GITHUB_TOKEN") or _env("NOTIFY_GITHUB_TOKEN"),
+            "github_repo": _env("GITHUB_REPOSITORY") or _env("NOTIFY_GITHUB_REPO"),
             "events": _env("NOTIFY_EVENTS", "verification_required,failed"),
         },
         ai={

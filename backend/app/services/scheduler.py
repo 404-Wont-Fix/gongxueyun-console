@@ -221,7 +221,16 @@ class AppScheduler:
             if _already_handled(db, account.id, day, kind) or _opposite_handled(db, account.id, day, kind) or _open_verification(db, account.id):
                 return
             logger.info("scheduled clock-in %s %s", account_id, kind)
-            clockin.submit_clock_in(db, account, kind, trigger="schedule")
+            result = clockin.submit_clock_in(db, account, kind, trigger="schedule")
+            if kind == "HOLIDAY" and result.status in {clockin.SUCCESS, clockin.DUPLICATE}:
+                # 休息日提醒：与 lele 同款，但我们的设计是提交休息卡而非跳过，
+                # 所以在休息卡落库后告知“今天不用打卡”。
+                notify(
+                    f"工学云 {account.label or account.phone} 休息日",
+                    f"{day} 法定假日，已提交休息卡，今日无需上下班打卡。",
+                    event="holiday",
+                    account_notify=account.notify,
+                )
 
     def _cycle_due(self, account_id: int) -> bool:
         """Throttled generation trigger: right away, then every ~30 minutes."""
@@ -268,6 +277,14 @@ class AppScheduler:
         if self._last_summary_day == today:
             return
         self._last_summary_day = today
+        # GitHub Issue 看板清理：只关自己开的（带 marker）超期任务，
+        # 最新几个永远保留，避免误关正在等待验证的链接。
+        try:
+            from .github_notify import clean_old
+
+            clean_old(keep_open_max=5, older_than_days=7)
+        except Exception as exc:  # noqa: BLE001
+            logger.info("github issue cleanup skipped: %s", type(exc).__name__)
         try:
             with SessionLocal() as db:
                 rows = db.scalars(

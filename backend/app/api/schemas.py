@@ -98,8 +98,10 @@ class AccountCreate(BaseModel):
     profile: ProfileIn = ProfileIn()
     morning_enabled: bool = True
     morning_time: str = "08:30"
+    morning_backup_time: str = ""
     evening_enabled: bool = True
     evening_time: str = "18:00"
+    evening_backup_time: str = ""
     weekdays: str = "1,2,3,4,5,6,7"
     calendar_enabled: bool = True
     report_time: str = "18:30"
@@ -115,6 +117,20 @@ class AccountCreate(BaseModel):
     @field_validator("morning_time", "evening_time", "report_time", "report_week_time", "report_month_time")
     @classmethod
     def _check_time(cls, value: str) -> str:
+        try:
+            hour, minute = (int(part) for part in value.split(":", 1))
+        except ValueError as exc:
+            raise ValueError("时间格式应为 HH:MM") from exc
+        if not (0 <= hour < 24 and 0 <= minute < 60):
+            raise ValueError("时间超出范围")
+        return f"{hour:02d}:{minute:02d}"
+
+    @field_validator("morning_backup_time", "evening_backup_time")
+    @classmethod
+    def _check_backup_time(cls, value: str | None) -> str:
+        value = (value or "").strip()
+        if not value:
+            return ""  # 空 = 关闭兑底槽
         try:
             hour, minute = (int(part) for part in value.split(":", 1))
         except ValueError as exc:
@@ -180,8 +196,10 @@ class AccountUpdate(BaseModel):
     profile: ProfileIn | None = None
     morning_enabled: bool | None = None
     morning_time: str | None = None
+    morning_backup_time: str | None = None
     evening_enabled: bool | None = None
     evening_time: str | None = None
+    evening_backup_time: str | None = None
     weekdays: str | None = None
     calendar_enabled: bool | None = None
     report_time: str | None = None
@@ -199,6 +217,22 @@ class AccountUpdate(BaseModel):
     def _check_time(cls, value: str | None) -> str | None:
         if value is None:
             return None
+        try:
+            hour, minute = (int(part) for part in value.split(":", 1))
+        except ValueError as exc:
+            raise ValueError("时间格式应为 HH:MM") from exc
+        if not (0 <= hour < 24 and 0 <= minute < 60):
+            raise ValueError("时间超出范围")
+        return f"{hour:02d}:{minute:02d}"
+
+    @field_validator("morning_backup_time", "evening_backup_time")
+    @classmethod
+    def _check_backup_time(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        if not value:
+            return ""
         try:
             hour, minute = (int(part) for part in value.split(":", 1))
         except ValueError as exc:
@@ -269,8 +303,10 @@ class AccountOut(BaseModel):
     profile: dict[str, Any]
     morning_enabled: bool
     morning_time: str
+    morning_backup_time: str
     evening_enabled: bool
     evening_time: str
+    evening_backup_time: str
     weekdays: str
     calendar_enabled: bool
     report_time: str
@@ -318,6 +354,10 @@ class ReportCycleRequest(BaseModel):
     step: Literal["all", "plan", "weeks", "days"] = "all"
     force: bool = False
     use_ai: bool = True
+    backfill_from: str | None = Field(
+        default=None,
+        description="YYYY-MM-DD；从该日期起允许补交历史漏交的周/月/日报",
+    )
 
     @field_validator("month")
     @classmethod
@@ -325,6 +365,14 @@ class ReportCycleRequest(BaseModel):
         if value is None or value == "":
             return None
         dt.date.fromisoformat(f"{value}-01")
+        return value
+
+    @field_validator("backfill_from")
+    @classmethod
+    def _check_backfill(cls, value: str | None) -> str | None:
+        if value is None or value == "":
+            return None
+        dt.date.fromisoformat(value)  # raises on bad format
         return value
 
 

@@ -85,6 +85,10 @@ def _apply_column_migrations() -> None:
         ("report_drafts", "upload_attempts", "INTEGER DEFAULT 0"),
         ("report_drafts", "last_attempt_at", "DATETIME"),
         ("report_drafts", "source", "VARCHAR(12) DEFAULT ''"),
+        ("accounts", "morning_backup_time", "VARCHAR(5) DEFAULT ''"),
+        ("accounts", "evening_backup_time", "VARCHAR(5) DEFAULT ''"),
+        ("verification_sessions", "issue_number", "INTEGER DEFAULT 0"),
+        ("verification_sessions", "register_created_at", "REAL DEFAULT 0"),
     ]
     inspector = inspect(engine)
     existing_tables = set(inspector.get_table_names())

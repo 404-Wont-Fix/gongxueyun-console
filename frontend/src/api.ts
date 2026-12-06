@@ -35,8 +35,10 @@ export interface Account {
   profile: Record<string, string>
   morning_enabled: boolean
   morning_time: string
+  morning_backup_time: string
   evening_enabled: boolean
   evening_time: string
+  evening_backup_time: string
   weekdays: string
   calendar_enabled: boolean
   report_time: string
@@ -210,6 +212,7 @@ export interface ReportCycleStatus {
 export interface ReportCycleResult {
   month: string
   step: string
+  backfill_from?: string
   plan: { created: boolean; plan: WritingPlan } | null
   generated: ReportDraft[]
   reused: ReportDraft[]
@@ -394,8 +397,19 @@ export const api = {
   regenerateDraft: (id: number) => request<ReportDraft>(`/drafts/${id}/regenerate`, { method: 'POST' }),
   generateCycle: (
     id: number,
-    body: { month?: string; step?: 'all' | 'plan' | 'weeks' | 'days'; force?: boolean; use_ai?: boolean },
+    body: {
+      month?: string
+      step?: 'all' | 'plan' | 'weeks' | 'days'
+      force?: boolean
+      use_ai?: boolean
+      backfill_from?: string
+    },
   ) => request<ReportCycleResult>(`/accounts/${id}/reports/generate-cycle`, { method: 'POST', body: JSON.stringify(body) }),
+  backfillSurveys: (id: number) =>
+    request<{ checked: number; updated: string[]; skipped: Record<string, number> }>(
+      `/accounts/${id}/reports/backfill-surveys`,
+      { method: 'POST' },
+    ),
   cycleStatus: (id: number) => request<ReportCycleStatus>(`/accounts/${id}/reports/cycle-status`),
   reportFormSchema: (id: number, type: string) =>
     request<ReportFormSchema>(`/accounts/${id}/reports/form-schema?type=${type}`),

@@ -70,7 +70,23 @@ def build_client(account: Account) -> GxyClient:
         package_version=settings.gxy_package_version,
         build_number=settings.gxy_build_number,
         code_version=settings.gxy_code_version,
+        http=_proxied_session(),
     )
+
+
+def _proxied_session():
+    """A fresh requests.Session with the resolved proxy attached (if any).
+
+    Only the gxy client session carries a proxy — notifications, calendars and
+    GitHub stay direct, so credentials never leak into the environment.
+    """
+    import requests
+
+    from . import proxy
+
+    session = requests.Session()
+    proxy.apply_to(session)
+    return session
 
 
 def persist_session(db: Session, account: Account, client: GxyClient) -> None:
@@ -126,6 +142,17 @@ def apply_manual_session(db: Session, account: Account, client: GxyClient) -> Lo
 
 def ensure_login(db: Session, account: Account, client: GxyClient) -> LoginUser:
     if client.session.ready:
+        if _session_soft_expired(account) and login_mode(account) != "token":
+            # 12h 软 TTL 主动续签（lele SESSION_CACHE_TTL 同款）：在写任务前
+            # 刷新凭证，避免 401 中途熔断。续签失败则沿用现有会话，绝不
+            # 因为主动续签把本来能用的会话弄挂。
+            try:
+                return login_account(db, account, client)
+            except Exception as exc:  # noqa: BLE001 - soft refresh is opportunistic
+                logger.info(
+                    "session soft-TTL refresh failed for account %s, reusing cached: %s",
+                    account.id, type(exc).__name__,
+                )
         return LoginUser(
             user_id=client.session.user_id,
             token=client.session.token,
@@ -133,6 +160,17 @@ def ensure_login(db: Session, account: Account, client: GxyClient) -> LoginUser:
             user_type=client.session.user_type,
         )
     return login_account(db, account, client)
+
+
+def _session_soft_expired(account: Account) -> bool:
+    ttl = get_settings().session_soft_ttl_seconds
+    if ttl <= 0 or not account.session_updated_at:
+        return False
+    stamp = account.session_updated_at
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=dt.timezone.utc)
+    age = (dt.datetime.now(dt.timezone.utc) - stamp).total_seconds()
+    return age >= ttl
 
 
 def refresh_plan(db: Session, account: Account, client: GxyClient) -> PlanSummary | None:

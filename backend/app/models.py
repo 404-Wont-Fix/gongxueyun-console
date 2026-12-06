@@ -86,10 +86,13 @@ class Account(Base):
 
     morning_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     morning_time: Mapped[str] = mapped_column(String(5), default="08:30")
+    # 二次兜底时间槽（lele 风格）：主槽未成功时，到点再试一次；空 = 关闭
+    morning_backup_time: Mapped[str] = mapped_column(String(5), default="")
     # --- report upload queue settings ---
     # report_time is the daily-report upload time (kept name for compatibility).
     evening_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     evening_time: Mapped[str] = mapped_column(String(5), default="18:00")
+    evening_backup_time: Mapped[str] = mapped_column(String(5), default="")
     weekdays: Mapped[str] = mapped_column(String(16), default="1,2,3,4,5,6,7")
     calendar_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     report_time: Mapped[str] = mapped_column(String(5), default="18:30")
@@ -175,6 +178,10 @@ class VerificationSession(Base):
 
     expires_at: Mapped[float] = mapped_column(Float, default=0.0)
     last_checked_at: Mapped[float] = mapped_column(Float, default=0.0)
+    # GitHub Issue 通知通道：验证任务对应的 Issue 编号（0 = 未开/未启用）
+    issue_number: Mapped[int] = mapped_column(Integer, default=0)
+    # 304 核验单（outRegisterNo）创建时刻：临近过期时自动续期重开单
+    register_created_at: Mapped[float] = mapped_column(Float, default=0.0)
     created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 

@@ -49,6 +49,7 @@ from ..models import Account, Execution, VerificationSession, utcnow
 from ..security import decrypt_secret, encrypt_secret
 from ..settings import get_settings
 from . import geo, runtime
+from .github_notify import open_issue
 from .notifier import notify
 
 logger = logging.getLogger(__name__)
@@ -457,9 +458,10 @@ def _interpret(
         session = _create_verification_session(
             db, account, client, execution, kind, day, body, response, verification_type=verification_type
         )
-        _notify_verification(
-            account, kind, day, "人脸验证" if marker == "303" else "账户本人安全验证"
-        )
+        label = "人脸验证" if marker == "303" else "账户本人安全验证"
+        link = _session_link(session)
+        _notify_verification(account, kind, day, label, link=link)
+        _open_verification_issue(db, account, session, kind, day, label, link)
         return ClockInResult(
             VERIFICATION,
             "需要本人完成安全验证后才能继续本次打卡",
@@ -550,6 +552,7 @@ def create_alipay_link(db: Session, account: Account, session_obj: VerificationS
         return
     session_obj.register_url_enc = encrypt_secret(register_url)
     session_obj.out_register_no_enc = encrypt_secret(out_register_no)
+    session_obj.register_created_at = time.time()
     db.add(session_obj)
     db.commit()
 
@@ -764,10 +767,73 @@ def complete_captcha(
     return result
 
 
-def _notify_verification(account: Account, kind: str, day: str, label: str) -> None:
+def _session_link(session: VerificationSession) -> str:
+    """Decrypted alipays:// deep link of a session (best effort)."""
+    if not session.register_url_enc:
+        return ""
+    try:
+        return safe_alipay_url(decrypt_secret(session.register_url_enc))
+    except ValueError:
+        return ""
+
+
+def _jump_url(link: str) -> str:
+    """WeChat-safe relay page URL when PUBLIC_BASE_URL is configured."""
+    base = get_settings().public_base_url
+    if not base or not link:
+        return ""
+    from urllib.parse import quote
+
+    return f"{base}/jump?url={quote(link, safe='')}"
+
+
+def _open_verification_issue(
+    db: Session,
+    account: Account,
+    session: VerificationSession,
+    kind: str,
+    day: str,
+    label: str,
+    link: str,
+) -> None:
+    """Open a GitHub Issue carrying the direct link (best effort, opt-in)."""
+    from .github_notify import enabled as github_enabled
+
+    if not github_enabled() or not link:
+        return
+    try:
+        jump = _jump_url(link)
+        body = (
+            f"## 📱 工学云验证提醒\n\n"
+            f"- 账号：`{account.label or account.phone}`\n"
+            f"- 日期/类型：`{day} {kind}`（{label}）\n"
+            f"- 后台轮询中，完成验证后会自动续提并回执本 Issue。\n\n"
+            f"**支付宝直跳链接**：\n```text\n{link}\n```\n"
+            + (f"\n**微信内打开（中转页）**：{jump}\n" if jump else "")
+            + "\n> 若链接过期，云端会自动续期并在此评论最新链接。"
+        )
+        number = open_issue(f"{day} {kind} 需要{label}", body)
+        if number:
+            session.issue_number = number
+            session.updated_at = utcnow()
+            db.add(session)
+            db.commit()
+    except Exception as exc:  # noqa: BLE001 - notification must never break the flow
+        logger.info("github issue open skipped: %s", type(exc).__name__)
+
+
+def _notify_verification(
+    account: Account, kind: str, day: str, label: str, *, link: str = ""
+) -> None:
+    body = f"{day} {kind} 需要{label}，请打开管理台完成验证。"
+    if link:
+        body += f"\n支付宝直跳：{link}"
+        jump = _jump_url(link)
+        if jump:
+            body += f"\n微信中转页：{jump}"
     notify(
         f"工学云 {account.label or account.phone} 需要验证",
-        f"{day} {kind} 需要{label}，请打开管理台完成验证。",
+        body,
         event="verification_required",
         account_notify=account.notify,
     )

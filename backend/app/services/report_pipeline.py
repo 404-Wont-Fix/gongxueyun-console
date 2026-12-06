@@ -53,16 +53,32 @@ def ensure_cycle(
     step: str = "all",
     force: bool = False,
     use_ai: bool = True,
+    backfill_from: str | None = None,
 ) -> dict[str, Any]:
-    """Generate the month's queue. Idempotent; safe to call as often as wanted."""
+    """Generate the month's queue. Idempotent; safe to call as often as wanted.
+
+    ``backfill_from`` (``YYYY-MM-DD``) lifts the "history is never generated"
+    guard for periods on/after that date — the lele ``REPORT_START_DATE``
+    behaviour: missed weeks/days/months from the given date onwards are
+    generated (and, in auto mode, uploaded by the queue) instead of skipped.
+    Without it the historical guard stays: no accidental backfill storms.
+    """
     if step not in ("all", *STEPS):
         raise ValueError("step 只能是 all / plan / weeks / days")
+    if backfill_from:
+        try:
+            floor = dt.date.fromisoformat(backfill_from)
+        except ValueError as exc:
+            raise ValueError("backfill_from 格式应为 YYYY-MM-DD") from exc
+    else:
+        floor = None
     today = dt.datetime.now(get_settings().tz).date()
     anchor = month or today.replace(day=1)
     month_start, month_end = _month_range(anchor)
     summary: dict[str, Any] = {
         "month": f"{anchor:%Y-%m}",
         "step": step,
+        "backfill_from": backfill_from or "",
         "plan": None,
         "generated": [],
         "reused": [],
@@ -75,20 +91,22 @@ def ensure_cycle(
         summary["plan"] = _ensure_month_plan(db, account, month_start, use_ai)
 
     if step in ("all", "plan"):
-        # 月报：围绕整月主题汇总；当月或未来月才生成（历史不自动补）。
-        if month_end >= today:
+        # 月报：围绕整月主题汇总；当月或未来月才生成。设置 backfill_from 时，
+        # 起始日期所在月及之后的历史月也允许生成（手动补交）。
+        if month_end >= today or (floor is not None and month_end >= floor):
             _ensure(db, account, "month", anchor, force=force, use_ai=use_ai, summary=summary)
 
     if step in ("all", "weeks"):
         for monday in _week_mondays(month_start, month_end):
-            if monday + dt.timedelta(days=6) < today:
-                continue  # 整周已过去的不自动生成（补录走手动）
+            week_end = monday + dt.timedelta(days=6)
+            if week_end < today and not (floor is not None and week_end >= floor):
+                continue  # 整周已过去的不自动生成（补录走手动/backfill_from）
             _ensure(db, account, "week", monday, force=force, use_ai=use_ai, summary=summary)
 
     if step in ("all", "days"):
         for iso in plans.working_days(month_start, month_end, account.weekdays):
             day = dt.date.fromisoformat(iso)
-            if day < today:
+            if day < today and not (floor is not None and day >= floor):
                 continue
             _ensure(db, account, "day", day, force=force, use_ai=use_ai, summary=summary)
 

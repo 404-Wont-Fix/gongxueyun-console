@@ -231,6 +231,7 @@ const wizardOpen = ref(false)
 const wizardStep = ref<1 | 2 | 3 | 4>(1)
 const wizardBusy = ref(false)
 const wizardForce = ref(false)
+const wizardBackfill = ref('')
 const wizardResult = ref<ReportCycleResult | null>(null)
 
 const WIZARD_STEPS = [
@@ -350,6 +351,7 @@ async function runWizardStep() {
       step,
       force: wizardForce.value,
       use_ai: true,
+      backfill_from: wizardBackfill.value || undefined,
     })
     await Promise.all([loadData(), loadPlans()])
   } catch (err) {
@@ -451,6 +453,32 @@ async function retryFailed() {
     await loadData()
   } catch (err) {
     toast.error('操作失败', err instanceof Error ? err.message : '')
+  } finally {
+    quickBusy.value = ''
+  }
+}
+
+async function backfillSurveys() {
+  if (!accountId.value || quickBusy.value) return
+  quickBusy.value = 'survey'
+  try {
+    const result = await api.backfillSurveys(accountId.value)
+    if (!result.checked) {
+      toast.info(
+        '远端没有可补填的报告',
+        '补填只处理「已提交到服务端」的报告；本地提交失败的草稿请用「补传 / 重试失败」重新上传（提交时会自动带上问卷）。',
+      )
+      return
+    }
+    const skipped = Object.entries(result.skipped)
+      .map(([key, count]) => `${key}:${count}`)
+      .join('，')
+    toast.info(
+      `问卷补填：检查 ${result.checked} 篇，补填 ${result.updated.length} 篇`,
+      result.updated.length ? result.updated.join('；') : `已跳过（${skipped || '无需补填'}）`,
+    )
+  } catch (err) {
+    toast.error('问卷补填失败', err instanceof Error ? err.message : '')
   } finally {
     quickBusy.value = ''
   }
@@ -847,6 +875,9 @@ onMounted(async () => {
           <button class="btn btn-soft" :disabled="!accountId || !!quickBusy" @click="retryFailed">
             <AppIcon name="refresh" :size="15" />补传 / 重试失败
           </button>
+          <button class="btn btn-soft" :disabled="!accountId || !!quickBusy" @click="backfillSurveys">
+            <AppIcon name="check" :size="15" />补填问卷
+          </button>
         </div>
       </div>
     </div>
@@ -1212,6 +1243,12 @@ onMounted(async () => {
           <strong>重新生成已有草稿</strong>
           <span>勾选后会覆盖未上传的旧草稿内容；已上传的不会被改动。</span>
         </div>
+      </label>
+
+      <label v-if="wizardStep > 1" class="field" style="margin-top: 8px">
+        <span>补交起始日期（可选，留空不补历史）</span>
+        <input v-model="wizardBackfill" class="input" type="date" />
+        <span class="tiny muted">设置后，从该日期起漏交的周/月/日报会一并生成并进入上传队列。</span>
       </label>
 
       <template #footer>

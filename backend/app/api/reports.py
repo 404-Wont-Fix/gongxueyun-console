@@ -166,8 +166,24 @@ def generate_cycle(
     month = dt.date.fromisoformat(f"{payload.month}-01") if payload.month else None
     try:
         return report_pipeline.ensure_cycle(
-            db, account, month=month, step=payload.step, force=payload.force, use_ai=payload.use_ai
+            db,
+            account,
+            month=month,
+            step=payload.step,
+            force=payload.force,
+            use_ai=payload.use_ai,
+            backfill_from=payload.backfill_from,
         )
+    except (GxyError, ValueError) as exc:
+        raise HTTPException(400, runtime.safe_error_message(exc)) from exc
+
+
+@router.post("/accounts/{account_id}/reports/backfill-surveys")
+def backfill_surveys(account_id: int, user: CurrentUser, db: DbSession) -> dict:
+    """In-place questionnaire backfill for submitted/unreviewed reports."""
+    account = account_for_user(db, user, account_id)
+    try:
+        return reports.backfill_missing_surveys(db, account)
     except (GxyError, ValueError) as exc:
         raise HTTPException(400, runtime.safe_error_message(exc)) from exc
 

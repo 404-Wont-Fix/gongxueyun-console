@@ -62,6 +62,132 @@ def week_options(db: Session, account: Account) -> list[dict[str, Any]]:
     return client.report_weeks()
 
 
+# -------------------------------------------------- survey backfill (v3/update)
+#
+# Schools with questionnaire-style reports leave already-submitted, not-yet-
+# reviewed reports without answers (submitted by older tooling or the app
+# before the form existed). lele's ``update_report_survey_if_missing`` fixes
+# them in place with ``practice/paper/v3/update`` — no delete, no re-submit.
+# Same safety rules as submission: reviewed reports are locked, an untouched
+# answer set is never rewritten, and the write is never blindly retried.
+
+
+def _is_unreviewed(state: Any) -> bool:
+    """未批阅判断：0 / "0" / None / "" 都算可改（接口可能回数字或字符串）。
+
+    已批阅的报告服务端会拒改，且绝不能被我们碰——所以只放行明确的 0。
+    """
+    if state is None:
+        return True
+    if isinstance(state, str):
+        return state.strip() in {"", "0"}
+    try:
+        return int(state) == 0
+    except (TypeError, ValueError):
+        return False
+
+
+def backfill_missing_surveys(
+    db: Session,
+    account: Account,
+    *,
+    report_types: tuple[str, ...] = ("week", "month"),
+    limit_per_type: int = 30,
+) -> dict[str, Any]:
+    """Fill missing questionnaire answers on submitted/unreviewed reports.
+
+    Returns ``{"checked": n, "updated": [...], "skipped": {...}}``. One
+    broken report must not stop the rest: every item is caught individually.
+    """
+    client = _client(db, account)
+    plan_id = _plan_id(db, account, client)
+    presets = form_preset_map(db, account)
+    checked = 0
+    updated: list[str] = []
+    skipped: dict[str, int] = {}
+
+    def skip(reason: str) -> None:
+        skipped[reason] = skipped.get(reason, 0) + 1
+
+    for report_type in report_types:
+        if report_type not in REPORT_FORM_TYPES:
+            continue
+        try:
+            items = client.list_reports(report_type=report_type, plan_id=plan_id)
+        except GxyError as exc:
+            logger.info("survey backfill list failed (%s): %s", report_type, type(exc).__name__)
+            continue
+        for item in items[:limit_per_type]:
+            if not isinstance(item, dict):
+                continue
+            # state: 0 = 未批阅（可改）；已批阅的绝不碰
+            if not _is_unreviewed(item.get("state")):
+                skip("reviewed")
+                continue
+            report_id = str(item.get("reportId") or "")
+            if not report_id:
+                skip("no_id")
+                continue
+            checked += 1
+            try:
+                detail = client.report_form(REPORT_FORM_TYPES[report_type], report_id=report_id)
+            except GxyError as exc:
+                logger.info("survey detail failed for %s: %s", report_id, type(exc).__name__)
+                skip("detail_failed")
+                continue
+            template = detail.get("formFieldDtoList")
+            if not isinstance(template, list) or not template:
+                skip("no_survey")
+                continue
+            # 详情页再校验一次批阅状态（lele 同款双重保险）：列表可能缓存
+            if not _is_unreviewed(detail.get("state")):
+                skip("reviewed")
+                continue
+            existing = detail.get("fieldEntityList")
+            if isinstance(existing, list) and existing and all(
+                str(field.get("value") or "").strip()
+                for field in existing
+                if isinstance(field, dict)
+            ) and len(existing) >= len(template):
+                skip("already_filled")
+                continue
+            fields = [dict(field) for field in template if isinstance(field, dict)]
+            filled = fill_form_values(fields, presets.get(report_type, {}))
+            payload: dict[str, Any] = {
+                "reportId": report_id,
+                "planId": detail.get("planId") or plan_id,
+                "reportType": detail.get("reportType") or report_type,
+                "title": detail.get("title") or item.get("title") or "",
+                "content": detail.get("content") or item.get("content") or "",
+                "weeks": detail.get("weeks"),
+                "yearmonth": detail.get("yearmonth"),
+                "startTime": detail.get("startTime"),
+                "endTime": detail.get("endTime"),
+                "jobId": detail.get("jobId") or "",
+                "attachments": detail.get("attachments") or "",
+                "address": detail.get("address"),
+                "longitude": detail.get("longitude"),
+                "latitude": detail.get("latitude"),
+                "formFieldDtoList": filled,
+                "fieldEntityList": filled,
+                "isWarning": 0,
+            }
+            try:
+                response = client.save_report(payload, update=True)
+            except GxyError as exc:
+                logger.info("survey update failed for %s: %s", report_id, type(exc).__name__)
+                skip("update_failed")
+                continue
+            if response.ok:
+                updated.append(str(payload["title"]))
+                logger.info("survey backfilled: %s", payload["title"])
+            else:
+                # v3/update rejected (school may not allow edits): keep the
+                # original report untouched and report honestly.
+                skip("rejected")
+    return {"checked": checked, "updated": updated, "skipped": skipped}
+
+
 # ------------------------------------------------------- school form presets
 #
 # 学校可能把报告配置成问卷式（提交体必须携带已作答的 formFieldDtoList，否则
@@ -353,7 +479,15 @@ def _template(
     day: dt.date,
     notes: str,
     plan_item: dict[str, Any] | None = None,
+    *,
+    variant_key: str = "",
 ) -> str:
+    """Built-in template with deterministic rotation.
+
+    lele keeps a rotating library so consecutive weeks never read identical;
+    we pick a variant from ``variant_key`` (the period key) so regeneration of
+    the same period is stable while different periods differ.
+    """
     plan = account.plan or {}
     company = str(plan.get("createName") or plan.get("planName") or "")
     body_notes = notes.strip()
@@ -364,16 +498,52 @@ def _template(
             body_notes = f"围绕「{plan_item['theme']}」，{body_notes}"
     body_notes = body_notes or "按计划完成岗位日常工作，遵守实习单位作息与安全规范。"
     label = TYPE_LABELS[report_type]
-    sections = [
-        f"一、实习概况\n本{label}在实习岗位继续开展实习工作，严格遵守单位考勤与安全管理要求。",
-        f"二、主要工作内容\n{body_notes}",
-        "三、学习与收获\n熟悉了岗位日常工作流程，提升了沟通协作与问题处理能力，"
-        "对专业知识的实际应用有了更具体的理解。",
-        "四、问题与改进\n遇到不熟悉的任务时先查阅资料并向指导老师请教，"
-        "后续将提前梳理任务清单，提高工作效率。",
-        "五、下一步计划\n按实习计划推进后续任务，及时记录工作过程，"
-        "保持与学校和实习单位的沟通。",
-    ]
+
+    variants = (
+        [
+            f"一、实习概况\n本{label}在实习岗位继续开展实习工作，严格遵守单位考勤与安全管理要求。",
+            f"二、主要工作内容\n{body_notes}",
+            "三、学习与收获\n熟悉了岗位日常工作流程，提升了沟通协作与问题处理能力，"
+            "对专业知识的实际应用有了更具体的理解。",
+            "四、问题与改进\n遇到不熟悉的任务时先查阅资料并向指导老师请教，"
+            "后续将提前梳理任务清单，提高工作效率。",
+            "五、下一步计划\n按实习计划推进后续任务，及时记录工作过程，"
+            "保持与学校和实习单位的沟通。",
+        ],
+        [
+            f"一、本周工作概述\n{label}围绕岗位职责有序开展工作，遵守单位各项规章制度与安全规范。",
+            f"二、具体工作内容\n{body_notes}",
+            "三、心得与成长\n通过实际动手，把课堂上学到的专业知识落到了具体场景中，"
+            "也更清楚了理论与工程实践之间的差距。",
+            "四、不足与改进\n对部分业务流程还不够熟练，已通过查阅文档与请教同事逐步补齐，"
+            "后续会提前做好任务拆解与时间安排。",
+            "五、后续安排\n继续按实习计划推进工作，定期向指导老师汇报进展，"
+            "遇到问题及时沟通，确保任务按时完成。",
+        ],
+        [
+            f"一、工作情况\n本{label}按计划在岗位上推进各项工作，考勤正常，未发生违规情况。",
+            f"二、主要任务\n{body_notes}",
+            "三、收获\n在任务执行过程中提升了独立排查问题的能力，"
+            "对开发/业务流程（按岗位实际）有了更直观的认识。",
+            "四、存在的问题\n初期对部分工具和流程不够熟悉导致效率偏低，"
+            "现已整理成笔记，避免重复踩坑。",
+            "五、工作计划\n下一步将围绕实习计划中的重点任务继续推进，"
+            "并做好工作记录与阶段总结。",
+        ],
+        [
+            f"一、总体情况\n{label}本周在实习岗位正常出勤，按要求完成各项工作任务。",
+            f"二、工作内容\n{body_notes}",
+            "三、学习体会\n将专业知识应用于实际工作，加深了对行业和岗位的理解，"
+            "沟通与协作能力也得到了锻炼。",
+            "四、改进方向\n面对新任务时先明确验收标准再动手，"
+            "遇到卡点主动请教，减少无效返工。",
+            "五、下周计划\n继续按实习计划落实任务，保持工作日志，"
+            "同步进展给指导老师与学校。",
+        ],
+    )
+    seed = variant_key or f"{report_type}:{day.isoformat()}"
+    index = sum(ord(ch) for ch in seed) % len(variants)
+    sections = list(variants[index])
     if company:
         sections.insert(0, f"实习单位：{company}")
     return "\n\n".join(sections)
@@ -507,7 +677,13 @@ def build_draft(
             form_fields = fill_form_values(
                 template, form_preset_map(db, account).get(report_type, {})
             )
-    except (GxyError, ValueError):
+    except (GxyError, ValueError) as exc:
+        # 静默降级会造出“无表单草稿”（提交时靠 submit 的现场拉取兑底），
+        # 但必须留痕，否则排查时看不到表单为什么没进草稿。
+        logger.info(
+            "draft form fetch skipped for %s/%s: %s",
+            account.id, report_type, type(exc).__name__,
+        )
         form_fields = []
     if report_type == "week":
         weeks_label = _next_week_label(db, account, client if isinstance(client, GxyClient) else None, plan_id)
@@ -550,7 +726,7 @@ def build_draft(
         except ai.AIError as exc:
             logger.info("AI report generation fell back to template: %s", str(exc)[:120])
     if not content:
-        content = _template(account, report_type, day, notes, plan_item)
+        content = _template(account, report_type, day, notes, plan_item, variant_key=period_key)
 
     draft = existing or ReportDraft(account_id=account.id, report_type=report_type)
     draft.title = report_title(report_type, day, weeks_label)
@@ -662,11 +838,43 @@ def submit_draft(db: Session, draft: ReportDraft, *, trigger: str = "manual") ->
         if job_id:
             overrides["jobId"] = job_id
 
-        # Re-fill right before the save: a draft may predate a preset, and a
-        # questionnaire-style school rejects saves with empty answers.
+        # 提交前确保拿到学校最新的表单模板（lele submit_single_report 同款
+        # "现拉"思路）：草稿可能生成于未登录/表单上线前，模板也可能已变更。
+        # 拉取成功 → 新模板为底，草稿里已填的值按字段 key 叠加（保留用户编辑），
+        # 再套预设与选择题默认；拉取失败 → 退回草稿已有字段，不阻断提交。
+        draft_fields = [dict(item) for item in (draft.form_fields or []) if isinstance(item, dict)]
+        template: list[dict[str, Any]] = []
+        try:
+            data = client.report_form(REPORT_FORM_TYPES[draft.report_type])
+            raw = data.get("formFieldDtoList") if isinstance(data, dict) else None
+            if isinstance(raw, list):
+                template = [dict(item) for item in raw if isinstance(item, dict)]
+            if template:
+                logger.info(
+                    "submit-time form fetch: draft %s got %d field(s) from server",
+                    draft.id, len(template),
+                )
+        except Exception as exc:  # noqa: BLE001 - 表单拉取是尽力而为，绝不阻断提交
+            logger.warning(
+                "submit-time form fetch failed for draft %s, using stored fields: %s: %s",
+                draft.id, type(exc).__name__, str(exc)[:160],
+            )
+        if template:
+            # 用户在编辑器里改过的值优先于新模板的空值（按字段 key 对齐）。
+            stored_values = {
+                form_field_key(item): str(item.get("value") or "").strip()
+                for item in draft_fields
+                if form_field_key(item) and str(item.get("value") or "").strip()
+            }
+            for field in template:
+                key = form_field_key(field)
+                if key and not str(field.get("value") or "").strip() and key in stored_values:
+                    field["value"] = stored_values[key]
+            base = template
+        else:
+            base = draft_fields
         form_fields = fill_form_values(
-            [dict(item) for item in (draft.form_fields or []) if isinstance(item, dict)],
-            form_preset_map(db, account).get(draft.report_type, {}),
+            base, form_preset_map(db, account).get(draft.report_type, {})
         )
         draft.form_fields = form_fields  # keep the record of what was actually sent
 
@@ -680,6 +888,28 @@ def submit_draft(db: Session, draft: ReportDraft, *, trigger: str = "manual") ->
             overrides=overrides,
         )
         response = client.save_report(payload)
+        # Expired token: the write was rejected, so one re-login + resend is
+        # safe (same rule as attendance). Token mode never auto-logs in.
+        if response.code == 401 or (response.code not in (200,) and _is_auth_text(response.msg)):
+            if runtime.login_mode(account) == "token":
+                draft.status = "failed"
+                draft.error = "token 已失效（Token 模式不会自动登录），请在账号设置里粘贴新 token"
+                db.add(draft)
+                db.commit()
+                runtime.finish_execution(
+                    db, execution, status="rejected", message=draft.error, account=account,
+                )
+                return {"status": "rejected", "message": draft.error, "draft": draft_view(draft)}
+            try:
+                runtime.login_account(db, account, client)
+                response = client.save_report(payload)
+            except GxyError as exc:
+                draft.status = "failed"
+                draft.error = f"刷新登录后重试失败：{runtime.safe_error_message(exc)}"
+                db.add(draft)
+                db.commit()
+                runtime.finish_execution(db, execution, status="failed", message=draft.error, account=account)
+                return {"status": "failed", "message": draft.error, "draft": draft_view(draft)}
         if not response.ok:
             draft.status = "failed"
             draft.error = f"code={response.code} msg={response.msg}"
@@ -734,6 +964,10 @@ def submit_draft(db: Session, draft: ReportDraft, *, trigger: str = "manual") ->
         db.commit()
         runtime.finish_execution(db, execution, status="failed", message=draft.error, account=account)
         return {"status": "failed", "message": draft.error, "draft": draft_view(draft)}
+
+
+def _is_auth_text(msg: str) -> bool:
+    return "token" in str(msg or "").lower() or "登录" in str(msg or "")
 
 
 def _report_exists_today(

@@ -163,5 +163,12 @@ def test_build_draft_falls_back_to_template(db, account, monkeypatch):
     monkeypatch.setattr(reports, "_client", lambda *args, **kwargs: (_ for _ in ()).throw(ValueError("offline")))
     monkeypatch.setattr(ai, "chat", lambda *args, **kwargs: (_ for _ in ()).throw(ai.AIError("no ai")))
     draft = reports.build_draft(db, account, report_type="day", day=dt.date(2026, 3, 2), use_ai=True)
-    assert "实习概况" in draft.content
+    # 模板库按 period_key 轮换（4 个变体），正文必须命中其中之一的首节标题。
+    assert any(
+        marker in draft.content
+        for marker in ("实习概况", "本周工作概述", "工作情况", "总体情况")
+    )
     assert draft.plan_id is None
+    # 同一 period 重新生成必须得到同一变体（确定性轮换）。
+    again = reports._template(account, "day", dt.date(2026, 3, 2), "", None, variant_key=draft.period_key)
+    assert again == draft.content

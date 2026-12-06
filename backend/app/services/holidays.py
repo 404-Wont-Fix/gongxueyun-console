@@ -280,8 +280,16 @@ def day_schedule(db: Session, account: Account, day: dt.date) -> dict:
     elif mode == "work":
         if account.morning_enabled:
             slots.append({"kind": "START", "time": account.morning_time})
+            # 二次兤底：主槽失败时到点再试（调度器的 _already_handled 前置
+            # 门禁保证已成功则秒跳，不会重复提交）。
+            backup_morning = (account.morning_backup_time or "").strip()
+            if backup_morning:
+                slots.append({"kind": "START", "time": backup_morning})
         if account.evening_enabled:
             slots.append({"kind": "END", "time": account.evening_time})
+            backup_evening = (account.evening_backup_time or "").strip()
+            if backup_evening:
+                slots.append({"kind": "END", "time": backup_evening})
     return {"mode": mode, "source": source, "reason": reason, "slots": slots,
             "automatic": account.enabled and account.auto_clock_in}
 

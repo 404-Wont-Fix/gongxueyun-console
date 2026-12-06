@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import logging
 from contextlib import asynccontextmanager
+from html import escape
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from .api.router import api_router
@@ -62,6 +64,37 @@ app.include_router(api_router, prefix="/api")
 @app.get("/api/health")
 def health() -> dict[str, str]:
     return {"status": "ok", "version": app.version}
+
+
+@app.get("/jump", include_in_schema=False)
+def jump(url: str = Query(...)) -> HTMLResponse:
+    """WeChat-safe relay page for the Alipay verification deep link.
+
+    WeChat's in-app browser swallows ``alipays://`` links; this page renders a
+    manual button plus an auto-redirect. Only ``alipays://`` targets are
+    accepted — anything else would turn the console into an open redirect.
+    """
+    parsed = urlsplit(url)
+    if parsed.scheme.lower() != "alipays" or not parsed.netloc:
+        return HTMLResponse(
+            "<meta charset='utf-8'><body style='font-family:sans-serif;text-align:center;padding:3em'>"
+            "<p>链接无效：仅支持支付宝验证链接。</p></body>",
+            status_code=400,
+        )
+    safe_url = escape(url, quote=True)
+    return HTMLResponse(
+        "<!doctype html><html lang='zh-CN'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>工学云验证跳转</title></head>"
+        "<body style='font-family:sans-serif;text-align:center;padding:3em 1.5em;background:#f7f8fa'>"
+        "<h3 style='font-weight:600'>即将前往支付宝完成验证</h3>"
+        "<p style='color:#666;font-size:14px'>若未自动跳转，请点击下方按钮；"
+        "微信内如被拦截，请点右上角菜单选择「在浏览器打开」。</p>"
+        f"<a href='{safe_url}' style='display:inline-block;margin-top:1em;padding:.8em 2em;"
+        "background:#1677ff;color:#fff;border-radius:24px;text-decoration:none;font-weight:600'>"
+        "👉 打开支付宝验证</a>"
+        f"<script>location.replace('{safe_url}')</script></body></html>"
+    )
 
 
 # Optional: serve a built frontend from the same container (single-image mode).

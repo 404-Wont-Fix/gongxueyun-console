@@ -37,6 +37,7 @@ from ..models import Account, Execution, VerificationSession, utcnow
 from ..security import decrypt_secret
 from ..settings import get_settings
 from . import clockin, runtime
+from .github_notify import close_issue, comment_issue
 from .notifier import notify
 
 logger = logging.getLogger(__name__)
@@ -46,6 +47,10 @@ TERMINAL = {"record_confirmed", "cancelled", "expired", "failed", "superseded", 
 # 已结束的验证任务在列表里保留多久：它们不该“用完就消失”，
 # 操作者需要能看到刚才那次到底是被确认、被取消还是超时了。
 CLOSED_RETENTION_SECONDS = 24 * 3600
+
+# 304 核验单（outRegisterNo）服务端约 5 分钟过期；提前 60 秒续期，
+# 续期后把新链接评论到原 Issue，避免用户点到旧链接（lele 同款策略）。
+REGISTER_RENEW_AFTER_SECONDS = 240
 
 
 def _account(db: Session, session_obj: VerificationSession) -> Account:
@@ -209,6 +214,88 @@ def _expire_if_needed(db: Session, session_obj: VerificationSession) -> None:
                 message=f"{session_obj.target_date} {session_obj.kind} 验证超时，未完成本人验证",
             )
         db.commit()
+        _finish_issue(db, session_obj, "⌛ 30 分钟内未完成验证，本次任务已结束。")
+
+
+def _finish_issue(db: Session, session_obj: VerificationSession, comment: str) -> None:
+    """Close the paired GitHub Issue with a receipt (best effort)."""
+    if not session_obj.issue_number:
+        return
+    try:
+        close_issue(session_obj.issue_number, comment)
+    except Exception as exc:  # noqa: BLE001 - notification must never break flow
+        logger.info("github issue close skipped: %s", type(exc).__name__)
+    session_obj.issue_number = 0
+    session_obj.updated_at = utcnow()
+    db.add(session_obj)
+    db.commit()
+
+
+def _renew_register_no(
+    db: Session, session_obj: VerificationSession, account: Account
+) -> bool:
+    """Re-create the 304 registration before the old ticket expires.
+
+    The platform invalidates ``outRegisterNo`` roughly every five minutes; the
+    polling loop re-issues it and pushes the fresh link to the same Issue so
+    the person always taps a live link. Returns True when a new ticket was
+    stored.
+    """
+    if session_obj.verification_type != "account":
+        return False
+    if not session_obj.out_register_no_enc or session_obj.verification_confirmed:
+        return False
+    if session_obj.register_created_at <= 0:
+        # Legacy row without a stamp: adopt now, renew on the next pass.
+        session_obj.register_created_at = time.time()
+        db.add(session_obj)
+        db.commit()
+        return False
+    age = time.time() - session_obj.register_created_at
+    if age < REGISTER_RENEW_AFTER_SECONDS:
+        return False
+    if time.time() >= session_obj.expires_at - 30:
+        return False  # session itself is about to expire; no point renewing
+    try:
+        client = runtime.build_client(account)
+        runtime.ensure_login(db, account, client)
+        data = client.create_alipay_registration()
+    except Exception as exc:  # noqa: BLE001 - renewal is best effort
+        logger.info("register renewal failed for account %s: %s", account.id, type(exc).__name__)
+        return False
+    link = clockin.safe_alipay_url(data.get("registerUrl"))
+    number = str(data.get("outRegisterNo") or "").strip()
+    if not link or not clockin.REGISTER_NO_RE.fullmatch(number):
+        logger.info("register renewal rejected for account %s: unusable response", account.id)
+        return False
+    from ..security import encrypt_secret
+
+    session_obj.register_url_enc = encrypt_secret(link)
+    session_obj.out_register_no_enc = encrypt_secret(number)
+    session_obj.register_created_at = time.time()
+    session_obj.updated_at = utcnow()
+    db.add(session_obj)
+    db.commit()
+    logger.info("register renewed for session %s", session_obj.id)
+
+    jump = clockin._jump_url(link)
+    notify(
+        f"工学云 {account.label or account.phone} 验证链接已续期",
+        f"{session_obj.target_date} {session_obj.kind} 的验证单号已自动刷新，请用最新链接完成刷脸：\n{link}"
+        + (f"\n微信中转页：{jump}" if jump else ""),
+        event="verification_required",
+        account_notify=account.notify,
+    )
+    if session_obj.issue_number:
+        try:
+            comment_issue(
+                session_obj.issue_number,
+                f"🔄 验证单号已过期，云端已自动续期，请用最新链接完成人脸核验：\n```text\n{link}\n```"
+                + (f"\n中转页：{jump}" if jump else ""),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.info("github issue renew comment skipped: %s", type(exc).__name__)
+    return True
 
 
 def check(db: Session, session_obj: VerificationSession) -> dict[str, Any]:
@@ -223,6 +310,8 @@ def check(db: Session, session_obj: VerificationSession) -> dict[str, Any]:
 
     if session_obj.verification_type == "account" and session_obj.out_register_no_enc:
         if not session_obj.verification_confirmed:
+            # Ticket expiring mid-wait: re-issue it so the tapped link stays live.
+            _renew_register_no(db, session_obj, account)
             try:
                 registration = decrypt_secret(session_obj.out_register_no_enc)
                 response = client.query_alipay_registration(registration)
@@ -445,6 +534,7 @@ def _mark_confirmed(
         message=f"{session_obj.target_date} {session_obj.kind} 验证通过，已由服务端记录确认",
     )
     db.commit()
+    _finish_issue(db, session_obj, f"✅ {session_obj.target_date} {session_obj.kind} 打卡已确认，任务关闭。")
     notify(
         f"工学云 {account.label or account.phone} 打卡已确认",
         f"{session_obj.target_date} {session_obj.kind} 已由服务端记录确认。",
@@ -471,6 +561,7 @@ def dismiss(db: Session, session_obj: VerificationSession) -> dict[str, Any]:
         message=f"{session_obj.target_date} {session_obj.kind} 验证任务已取消（不影响官方记录）",
     )
     db.commit()
+    _finish_issue(db, session_obj, "❌ 任务已被操作者取消，关闭本 Issue。")
     return public_view(db, session_obj)
 
 

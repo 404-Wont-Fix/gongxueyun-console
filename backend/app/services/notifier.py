@@ -8,6 +8,9 @@ no request bodies.
 from __future__ import annotations
 
 import logging
+import smtplib
+from email.header import Header
+from email.mime.text import MIMEText
 from typing import Any
 
 import requests
@@ -86,4 +89,44 @@ def notify(
         except requests.RequestException as exc:
             logger.warning("ntfy notification failed: %s", type(exc).__name__)
 
+    if _send_email(channels, title, body):
+        sent.append("email")
+
     return sent
+
+
+def _send_email(channels: dict[str, str], title: str, body: str) -> bool:
+    """SMTP notification (lele-compatible env names, see settings.notify).
+
+    465 uses implicit TLS, any other port tries STARTTLS — matching the
+    upstream behaviour so Gmail/QQ/163 all work with their documented ports.
+    """
+    user = (channels.get("smtp_user") or "").strip()
+    password = (channels.get("smtp_password") or "").strip()
+    recipient = (channels.get("smtp_recipient") or user).strip()
+    server = (channels.get("smtp_server") or "smtp.gmail.com").strip()
+    try:
+        port = int(channels.get("smtp_port") or 465)
+    except ValueError:
+        port = 465
+    if not (user and password and recipient):
+        return False
+    try:
+        message = MIMEText(body, "plain", "utf-8")
+        message["From"] = Header(user, "utf-8")
+        message["To"] = Header(recipient, "utf-8")
+        message["Subject"] = Header(title, "utf-8")
+        if port == 465:
+            smtp: smtplib.SMTP = smtplib.SMTP_SSL(server, port, timeout=_TIMEOUT)
+        else:
+            smtp = smtplib.SMTP(server, port, timeout=_TIMEOUT)
+            smtp.starttls()
+        try:
+            smtp.login(user, password)
+            smtp.sendmail(user, [recipient], message.as_string())
+        finally:
+            smtp.quit()
+        return True
+    except (smtplib.SMTPException, OSError) as exc:
+        logger.warning("email notification failed: %s", type(exc).__name__)
+        return False

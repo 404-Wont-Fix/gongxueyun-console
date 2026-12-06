@@ -147,8 +147,11 @@ def capabilities(_: CurrentUser, db: DbSession) -> dict:
         "notify_channels": [
             name
             for name, value in settings.notify.items()
-            if name != "events" and value
-        ],
+            if name not in {"events", "smtp_password", "smtp_user", "smtp_recipient", "smtp_server", "smtp_port", "github_token", "github_repo"}
+            and value
+        ]
+        + (["email"] if settings.notify.get("smtp_user") else [])
+        + (["github_issue"] if settings.notify.get("github_token") and settings.notify.get("github_repo") else []),
     }
 
 
@@ -167,8 +170,22 @@ def read_settings(_: AdminUser) -> dict:
             "pushplus": mask(settings.notify.get("pushplus", "")),
             "serverchan": mask(settings.notify.get("serverchan", "")),
             "ntfy": mask(settings.notify.get("ntfy", "")),
+            "smtp_user": settings.notify.get("smtp_user", ""),
+            "smtp_password": mask(settings.notify.get("smtp_password", "")),
+            "smtp_recipient": settings.notify.get("smtp_recipient", ""),
+            "smtp_server": settings.notify.get("smtp_server", ""),
+            "smtp_port": settings.notify.get("smtp_port", ""),
+            "github_repo": settings.notify.get("github_repo", ""),
+            "github_token": mask(settings.notify.get("github_token", "")),
             "events": settings.notify.get("events", ""),
         },
+        "proxy": {
+            "static": mask(settings.gxy_proxy_url),
+            "dynamic_api": settings.gxy_proxy_api_url,
+            "probe": settings.gxy_proxy_probe,
+        },
+        "session_soft_ttl_seconds": settings.session_soft_ttl_seconds,
+        "public_base_url": settings.public_base_url,
         "ai": {
             "base_url": settings.ai.get("base_url", ""),
             "model": settings.ai.get("model", ""),
