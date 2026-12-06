@@ -28,11 +28,24 @@ const reportOptions = [
   { value: 'week', label: '周报' },
   { value: 'month', label: '月报' },
 ]
+const weekDayOptions = [
+  { value: 'auto', label: '自动 · 周内最后工作日' },
+  ...['1', '2', '3', '4', '5', '6', '7'].map((value) => ({ value, label: `每周${weekdayLabel[value]}` })),
+]
+const monthDayOptions = [
+  { value: 'auto', label: '自动 · 月内最后工作日' },
+  { value: 'last', label: '自然月最后一天' },
+  ...Array.from({ length: 31 }, (_, index) => ({ value: String(index + 1), label: `每月 ${index + 1} 日` })),
+]
 
 const form = reactive({
   label: '',
   phone: '',
   password: '',
+  login_mode: 'android' as 'android' | 'web' | 'token',
+  manual_token: '',
+  manual_user_id: '',
+  manual_role_key: 'student',
   enabled: true,
   auto_clock_in: false,
   auto_reports: false,
@@ -42,8 +55,13 @@ const form = reactive({
   evening_time: '18:00',
   weekdays: ['1', '2', '3', '4', '5', '6', '7'] as string[],
   calendar_enabled: true,
-  report_time: '21:00',
-  report_types: ['day'] as string[],
+  report_time: '18:30',
+  report_types: ['day', 'week', 'month'] as string[],
+  report_mode: 'manual' as 'auto' | 'manual',
+  report_week_day: 'auto',
+  report_week_time: '17:30',
+  report_month_day: 'auto',
+  report_month_time: '17:30',
   mirror_attendence_time: true,
   address: '',
   latitude: '' as string | number,
@@ -74,6 +92,10 @@ function resetForm() {
     label: '',
     phone: '',
     password: '',
+    login_mode: 'android' as const,
+    manual_token: '',
+    manual_user_id: '',
+    manual_role_key: 'student',
     enabled: true,
     auto_clock_in: false,
     auto_reports: false,
@@ -83,8 +105,13 @@ function resetForm() {
     evening_time: '18:00',
     weekdays: ['1', '2', '3', '4', '5', '6', '7'],
     calendar_enabled: true,
-    report_time: '21:00',
-    report_types: ['day'],
+    report_time: '18:30',
+    report_types: ['day', 'week', 'month'],
+    report_mode: 'manual' as const,
+    report_week_day: 'auto',
+    report_week_time: '17:30',
+    report_month_day: 'auto',
+    report_month_time: '17:30',
     mirror_attendence_time: true,
     address: '',
     latitude: '',
@@ -124,6 +151,10 @@ function openEdit(account: Account) {
     label: account.label,
     phone: account.phone,
     password: '',
+    login_mode: account.login_mode === 'web' || account.login_mode === 'token' ? account.login_mode : 'android',
+    manual_token: '',
+    manual_user_id: account.manual_user_id || '',
+    manual_role_key: 'student',
     enabled: account.enabled,
     auto_clock_in: account.auto_clock_in,
     auto_reports: account.auto_reports,
@@ -135,6 +166,11 @@ function openEdit(account: Account) {
     calendar_enabled: account.calendar_enabled,
     report_time: account.report_time,
     report_types: (account.report_types || '').split(',').filter(Boolean),
+    report_mode: account.report_mode === 'auto' ? 'auto' : 'manual',
+    report_week_day: account.report_week_day || 'auto',
+    report_week_time: account.report_week_time || '17:30',
+    report_month_day: account.report_month_day || 'auto',
+    report_month_time: account.report_month_time || '17:30',
     mirror_attendence_time: account.mirror_attendence_time,
     address: String(location.address || ''),
     latitude: (location.latitude as number) ?? '',
@@ -182,8 +218,21 @@ function applyMap(payload: { lat: number; lng: number; address: string; province
 }
 
 async function save() {
-  if (!form.phone || (!editing.value && !form.password)) {
-    toast.error('信息不完整', '手机号和密码为必填项')
+  if (!form.phone) {
+    toast.error('信息不完整', '手机号为必填项')
+    return
+  }
+  if (form.login_mode === 'token') {
+    if (!form.manual_token && !editing.value?.has_manual_token) {
+      toast.error('缺少 Token', 'Token 登录方式需要粘贴一个 token')
+      return
+    }
+    if (form.manual_token && form.manual_token.trim().split('.').length !== 3) {
+      toast.error('Token 格式不对', '应该是三段的 JWT（中间两个点）')
+      return
+    }
+  } else if (!form.password && !editing.value) {
+    toast.error('缺少密码', '手机 / 网页登录方式需要工学云密码')
     return
   }
   if (!form.address) {
@@ -196,6 +245,14 @@ async function save() {
       label: form.label || form.phone,
       phone: form.phone,
       ...(form.password ? { password: form.password } : {}),
+      login_mode: form.login_mode,
+      ...(form.manual_token
+        ? {
+            manual_token: form.manual_token.trim(),
+            manual_user_id: form.manual_user_id.trim(),
+            manual_role_key: form.manual_role_key,
+          }
+        : {}),
       enabled: form.enabled,
       auto_clock_in: form.auto_clock_in,
       auto_reports: form.auto_reports,
@@ -228,6 +285,11 @@ async function save() {
       calendar_enabled: form.calendar_enabled,
       report_time: form.report_time,
       report_types: form.report_types.join(',') || 'day',
+      report_mode: form.report_mode,
+      report_week_day: form.report_week_day,
+      report_week_time: form.report_week_time,
+      report_month_day: form.report_month_day,
+      report_month_time: form.report_month_time,
       mirror_attendence_time: form.mirror_attendence_time,
       notify: { webhook: form.webhook, pushplus: form.pushplus },
     }
@@ -386,7 +448,7 @@ onMounted(load)
           </div>
           <div class="meta">
             <span class="tiny muted">报告</span>
-            <span class="strong">{{ account.auto_reports ? account.report_time : '手动' }}</span>
+            <span class="strong">{{ account.auto_reports ? (account.report_mode === 'auto' ? '自动' : '手动') + ' · ' + account.report_time : '已关闭' }}</span>
           </div>
         </div>
 
@@ -433,6 +495,79 @@ onMounted(load)
             <input v-model="form.password" class="input" type="password" autocomplete="new-password" placeholder="登录密码" />
             <span class="hint">使用 APP_SECRET 派生密钥加密后存入数据库，接口不会回传。</span>
           </div>
+        </div>
+      </div>
+
+      <div class="form-section">
+        <div class="form-section-title"><AppIcon name="key" :size="15" />登录方式</div>
+        <div class="mode-cards">
+          <button
+            type="button"
+            class="mode-card"
+            :class="{ active: form.login_mode === 'android' }"
+            @click="form.login_mode = 'android'"
+          >
+            <AppIcon name="phone" :size="18" />
+            <strong>手机登录</strong>
+            <span>App 端 loginType=android。每次重新登录都会挤掉手机上的登录。</span>
+          </button>
+          <button
+            type="button"
+            class="mode-card"
+            :class="{ active: form.login_mode === 'web' }"
+            @click="form.login_mode = 'web'"
+          >
+            <AppIcon name="globe" :size="18" />
+            <strong>网页登录</strong>
+            <span>网页端 loginType=web，6 字段 + slider- 前缀 uuid。不挤掉手机端。</span>
+          </button>
+          <button
+            type="button"
+            class="mode-card"
+            :class="{ active: form.login_mode === 'token' }"
+            @click="form.login_mode = 'token'"
+          >
+            <AppIcon name="key" :size="18" />
+            <strong>输入 Token</strong>
+            <span>只复用你抓的 token，不调登录接口，手机和它互不影响。</span>
+          </button>
+        </div>
+
+        <div v-if="form.login_mode === 'token'" class="form-grid">
+          <div class="field span-2">
+            <label>Token</label>
+            <textarea
+              v-model="form.manual_token"
+              class="textarea"
+              rows="3"
+              placeholder="粘贴 authorization 的值（三段式 JWT，以 eyJ 开头）"
+            />
+            <span class="hint">
+              抓包位置：网页端 F12 → Network → 任一 api.moguding.net 请求的 authorization 头。
+              {{ editing?.has_manual_token ? '已保存一个 token，留空则不修改。' : '' }}
+            </span>
+          </div>
+          <div class="field">
+            <label>用户 ID（userId）</label>
+            <input v-model="form.manual_user_id" class="input" placeholder="留空则从 token 自动解析" />
+          </div>
+          <div class="field">
+            <label>角色 roleKey</label>
+            <select v-model="form.manual_role_key" class="select">
+              <option value="student">student（学生）</option>
+              <option value="teacher">teacher（老师）</option>
+            </select>
+          </div>
+        </div>
+        <div v-else class="mode-note">
+          <AppIcon name="info" :size="15" />
+          <span>
+            {{
+              form.login_mode === 'web'
+                ? '网页登录不会挤掉手机端登录；手机端重新登录也不会挤掉它。若服务端对 web token 有额外限制，可在执行日志里看到具体 code/msg。'
+                : '手机登录会占用手机端会话槽位：本工具重新登录时，你手机上的工学云会掉线。想两边共存请改用「网页登录」或「输入 Token」。'
+            }}
+          </span>
         </div>
       </div>
 
@@ -592,11 +727,38 @@ onMounted(load)
         <div class="form-section-title"><AppIcon name="file" :size="15" />报告与通知</div>
         <div class="form-grid">
           <div class="field">
-            <label>报告提交时间</label>
+            <label>上传模式</label>
+            <select v-model="form.report_mode" class="select">
+              <option value="auto">自动 — 到点自动上传并回查确认</option>
+              <option value="manual">手动 — 到点只提醒，我一键上传</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>日报上传时刻</label>
             <input v-model="form.report_time" class="input" type="time" />
           </div>
           <div class="field">
-            <label>自动生成的报告类型</label>
+            <label>周报上传日</label>
+            <select v-model="form.report_week_day" class="select">
+              <option v-for="option in weekDayOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>周报上传时刻</label>
+            <input v-model="form.report_week_time" class="input" type="time" />
+          </div>
+          <div class="field">
+            <label>月报上传日</label>
+            <select v-model="form.report_month_day" class="select">
+              <option v-for="option in monthDayOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>月报上传时刻</label>
+            <input v-model="form.report_month_time" class="input" type="time" />
+          </div>
+          <div class="field">
+            <label>参与自动化的报告类型</label>
             <div class="row wrap" style="gap: 6px">
               <button
                 v-for="option in reportOptions"
@@ -620,8 +782,8 @@ onMounted(load)
         </div>
         <label class="switch-row">
           <div>
-            <strong>自动提交报告</strong>
-            <span>到点后生成草稿并直接提交，提交后会回查列表确认</span>
+            <strong>启用报告自动化</strong>
+            <span>自动生成 月规划 → 周报 → 日报 草稿；到点按“自动/手动”模式上传或提醒。关闭后仅保留向导与一键上传。</span>
           </div>
           <button class="switch" :class="{ on: form.auto_reports }" @click="form.auto_reports = !form.auto_reports" />
         </label>
@@ -776,6 +938,66 @@ onMounted(load)
   font-weight: 600;
   color: var(--muted);
   cursor: pointer;
+}
+
+.mode-cards {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.mode-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  padding: 13px 14px;
+  border-radius: 13px;
+  border: 1px solid var(--line-strong);
+  background: #fff;
+  text-align: left;
+  cursor: pointer;
+  transition: all 0.15s var(--ease);
+}
+.mode-card:hover {
+  border-color: rgba(79, 70, 229, 0.4);
+}
+.mode-card.active {
+  border-color: rgba(79, 70, 229, 0.55);
+  background: linear-gradient(135deg, rgba(79, 70, 229, 0.08), rgba(14, 165, 164, 0.05));
+  box-shadow: var(--shadow-sm);
+}
+.mode-card svg {
+  color: var(--primary-600);
+}
+.mode-card strong {
+  font-size: 13px;
+}
+.mode-card span {
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+.mode-note {
+  display: flex;
+  gap: 9px;
+  align-items: flex-start;
+  padding: 11px 13px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--ink-2);
+}
+.mode-note svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--primary);
+}
+@media (max-width: 640px) {
+  .mode-cards {
+    grid-template-columns: 1fr;
+  }
 }
 
 @media (max-width: 640px) {

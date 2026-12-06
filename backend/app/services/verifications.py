@@ -20,17 +20,20 @@ Rules that protect the account:
 
 from __future__ import annotations
 
+import base64
+import datetime as dt
+import io
 import logging
 import time
 import uuid
 from typing import Any
 from urllib.parse import quote
 
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session
 
 from ..gxy.errors import GxyError
-from ..models import Account, VerificationSession, utcnow
+from ..models import Account, Execution, VerificationSession, utcnow
 from ..security import decrypt_secret
 from ..settings import get_settings
 from . import clockin, runtime
@@ -38,7 +41,11 @@ from .notifier import notify
 
 logger = logging.getLogger(__name__)
 
-TERMINAL = {"record_confirmed", "cancelled", "expired", "failed", "superseded"}
+TERMINAL = {"record_confirmed", "cancelled", "expired", "failed", "superseded", "submitted_unconfirmed"}
+
+# 已结束的验证任务在列表里保留多久：它们不该“用完就消失”，
+# 操作者需要能看到刚才那次到底是被确认、被取消还是超时了。
+CLOSED_RETENTION_SECONDS = 24 * 3600
 
 
 def _account(db: Session, session_obj: VerificationSession) -> Account:
@@ -48,8 +55,73 @@ def _account(db: Session, session_obj: VerificationSession) -> Account:
     return account
 
 
+def _close_execution(
+    db: Session,
+    session_obj: VerificationSession,
+    account: Account,
+    *,
+    status: str,
+    message: str,
+) -> None:
+    """Mirror the verification outcome onto the execution log.
+
+    Without this the execution stays “待验证” forever even after the record was
+    confirmed — which reads as “验证通过了却没有验证通过的记录”。
+    """
+    if not session_obj.execution_id:
+        return
+    execution = db.get(Execution, session_obj.execution_id)
+    if execution is None:
+        return
+    if execution.status != status:
+        execution.status = status
+        execution.message = str(message)[:500]
+        db.add(execution)
+    if status == clockin.SUCCESS:
+        clockin._mark_guard(db, execution, account, session_obj.target_date, session_obj.kind)
+
+
+def _expected_attendance_id(session_obj: VerificationSession) -> str:
+    """The ``attendanceId`` this attempt's save response handed back, if any."""
+    data = clockin.load_payload(session_obj).get("response_data")
+    return str(data.get("attendanceId") or "") if isinstance(data, dict) else ""
+
+
+def _attempt_boundary(session_obj: VerificationSession) -> str:
+    """Beijing-local stamp of the attempt, used to reject older records."""
+    created = session_obj.created_at
+    if created is None:
+        return ""
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=dt.timezone.utc)
+    return created.astimezone(get_settings().tz).strftime("%Y-%m-%d %H:%M:%S")
+
+
 def browser_link(register_url: str) -> str:
     return f"https://ds.alipay.com/?scheme={quote(register_url, safe='')}"
+
+
+def link_qr(register_url: str) -> str:
+    """Data URL of a scannable QR encoding the deep link (best effort).
+
+    Phones open ``alipays://`` straight into Alipay, which is the reliable way
+    to start the verification from a desktop session (WeChat and desktop
+    browsers refuse to hand the custom scheme over). Generated locally so the
+    link never goes to a third-party QR service.
+    """
+    if not register_url:
+        return ""
+    try:
+        import qrcode
+    except Exception:  # noqa: BLE001 - QR is an optional convenience
+        logger.info("qrcode package missing; verification QR disabled")
+        return ""
+    qr = qrcode.QRCode(error_correction=qrcode.constants.ERROR_CORRECT_M, box_size=6, border=2)
+    qr.add_data(register_url)
+    qr.make(fit=True)
+    buffer = io.BytesIO()
+    qr.make_image(fill_color="black", back_color="white").save(buffer, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii")
 
 
 def public_view(db: Session, session_obj: VerificationSession) -> dict[str, Any]:
@@ -59,9 +131,10 @@ def public_view(db: Session, session_obj: VerificationSession) -> dict[str, Any]
     link = ""
     if session_obj.register_url_enc:
         try:
-            link = decrypt_secret(session_obj.register_url_enc)
+            link = clockin.safe_alipay_url(decrypt_secret(session_obj.register_url_enc))
         except ValueError:
             link = ""
+    state = "expired" if expired else session_obj.state
     return {
         "id": session_obj.id,
         "account_id": session_obj.account_id,
@@ -69,7 +142,7 @@ def public_view(db: Session, session_obj: VerificationSession) -> dict[str, Any]
         "kind": session_obj.kind,
         "target_date": session_obj.target_date,
         "verification_type": session_obj.verification_type,
-        "state": "expired" if expired else session_obj.state,
+        "state": state,
         "verification_confirmed": session_obj.verification_confirmed,
         "record_confirmed": session_obj.record_confirmed,
         "resume_attempted": session_obj.resume_attempted,
@@ -82,6 +155,8 @@ def public_view(db: Session, session_obj: VerificationSession) -> dict[str, Any]
         "has_link": bool(link),
         "link": link,
         "browser_link": browser_link(link) if link else "",
+        "link_qr": link_qr(link) if link else "",
+        "is_open": state not in TERMINAL,
         "captcha": clockin.public_captcha(snapshot) if session_obj.state == "captcha_required" else None,
         "note": snapshot.get("reason") or "",
         "can_resume": (
@@ -97,7 +172,15 @@ def list_sessions(db: Session, *, account_ids: list[int], include_closed: bool =
         return []
     stmt = select(VerificationSession).where(VerificationSession.account_id.in_(account_ids))
     if not include_closed:
-        stmt = stmt.where(VerificationSession.state.not_in(list(TERMINAL)))
+        # 已结束的任务再留 24 小时，方便回看“刚才那次到底怎么了”；
+        # 只把真正的历史行过滤掉，而不是用完就从列表里消失。
+        cutoff = time.time() - CLOSED_RETENTION_SECONDS
+        stmt = stmt.where(
+            or_(
+                VerificationSession.state.not_in(list(TERMINAL)),
+                VerificationSession.expires_at > cutoff,
+            )
+        )
     stmt = stmt.order_by(VerificationSession.created_at.desc()).limit(100)
     return [public_view(db, row) for row in db.scalars(stmt)]
 
@@ -111,11 +194,20 @@ def get(db: Session, session_id: str, *, account_ids: list[int]) -> Verification
 
 def _expire_if_needed(db: Session, session_obj: VerificationSession) -> None:
     if time.time() >= session_obj.expires_at and session_obj.state not in TERMINAL:
+        account = db.get(Account, session_obj.account_id)
         session_obj.state = "expired"
         session_obj.payload_enc = ""
         session_obj.register_url_enc = ""
         session_obj.out_register_no_enc = ""
         db.add(session_obj)
+        if account is not None:
+            _close_execution(
+                db,
+                session_obj,
+                account,
+                status="expired",
+                message=f"{session_obj.target_date} {session_obj.kind} 验证超时，未完成本人验证",
+            )
         db.commit()
 
 
@@ -134,13 +226,32 @@ def check(db: Session, session_obj: VerificationSession) -> dict[str, Any]:
             try:
                 registration = decrypt_secret(session_obj.out_register_no_enc)
                 response = client.query_alipay_registration(registration)
-                session_obj.verification_confirmed = clockin.query_succeeded(response)
+                # 自动轮询只信“明确返回 true”的结果；200 + null 只说明查到了，
+                # 不代表本人已经完成验证，不能据此自己往下走。
+                session_obj.verification_confirmed = clockin.query_confirmed(response)
             except (GxyError, ValueError) as exc:
                 logger.info("queryAxdj failed: %s", type(exc).__name__)
 
+    expect_id = _expected_attendance_id(session_obj)
     confirmed, server_time, state = clockin.confirm_record(
-        db, account, client, session_obj.target_date, session_obj.kind, attempts=1
+        db,
+        account,
+        client,
+        session_obj.target_date,
+        session_obj.kind,
+        attempts=1,
+        expect_id=expect_id or None,
+        # 有 attendanceId 就只认那一条；没有就只是“看一眼有没有同名卡”，
+        # 据此给操作者提示，但绝不自动关单。
+        not_before=None,
     )
+    if server_time:
+        session_obj.server_time = server_time
+    if confirmed and not expect_id:
+        # 没有 attendanceId 就无法证明这条记录属于本次打卡（可能是更早的同名卡）；
+        # 自动轮询不关单，留给本人点「我已完成验证」。
+        confirmed = False
+        session_obj.resume_state = "record_seen_unconfirmed"
     session_obj.last_checked_at = time.time()
     session_obj.updated_at = utcnow()
     if confirmed:
@@ -194,7 +305,15 @@ def resume(db: Session, session_obj: VerificationSession, *, trigger: str = "man
 
         # 2) Maybe the first request already landed (verification completed late).
         confirmed, server_time, state = clockin.confirm_record(
-            db, account, client, session_obj.target_date, session_obj.kind, attempts=2, delay=1.0
+            db,
+            account,
+            client,
+            session_obj.target_date,
+            session_obj.kind,
+            attempts=2,
+            delay=1.0,
+            expect_id=_expected_attendance_id(session_obj) or None,
+            not_before=_attempt_boundary(session_obj),
         )
         if confirmed:
             return {"status": "record_confirmed", "view": _mark_confirmed(db, session_obj, account, server_time)}
@@ -222,6 +341,7 @@ def resume(db: Session, session_obj: VerificationSession, *, trigger: str = "man
             session_obj.state = "failed"
             session_obj.resume_state = "context_missing"
             db.add(session_obj)
+            _close_execution(db, session_obj, account, status="failed", message="验证后续提失败：原请求上下文缺失")
             db.commit()
             return {"status": "context_missing", "view": public_view(db, session_obj)}
 
@@ -242,6 +362,13 @@ def resume(db: Session, session_obj: VerificationSession, *, trigger: str = "man
         except GxyError as exc:
             session_obj.resume_state = "uncertain"
             db.add(session_obj)
+            _close_execution(
+                db,
+                session_obj,
+                account,
+                status="submitted_unconfirmed",
+                message=f"{session_obj.target_date} {session_obj.kind} 续提结果未知，请核对考勤记录",
+            )
             db.commit()
             return {
                 "status": "uncertain",
@@ -258,7 +385,15 @@ def resume(db: Session, session_obj: VerificationSession, *, trigger: str = "man
             return {"status": "verification_required_again", "view": public_view(db, session_obj)}
 
         confirmed, server_time, state = clockin.confirm_record(
-            db, account, client, session_obj.target_date, session_obj.kind, attempts=3, delay=1.5
+            db,
+            account,
+            client,
+            session_obj.target_date,
+            session_obj.kind,
+            attempts=3,
+            delay=1.5,
+            expect_id=clockin.attendance_id_of(response) or None,
+            not_before=_attempt_boundary(session_obj),
         )
         session_obj.last_checked_at = time.time()
         if confirmed:
@@ -266,6 +401,17 @@ def resume(db: Session, session_obj: VerificationSession, *, trigger: str = "man
         session_obj.resume_state = "submitted_unconfirmed" if response.ok else "rejected"
         session_obj.state = "submitted_unconfirmed" if response.ok else "failed"
         db.add(session_obj)
+        _close_execution(
+            db,
+            session_obj,
+            account,
+            status="submitted_unconfirmed" if response.ok else "rejected",
+            message=(
+                f"{session_obj.target_date} {session_obj.kind} 已续提，等待记录确认"
+                if response.ok
+                else f"{session_obj.target_date} {session_obj.kind} 续提被拒绝：code={response.code}"
+            ),
+        )
         db.commit()
         return {
             "status": session_obj.resume_state,
@@ -291,6 +437,13 @@ def _mark_confirmed(
     account.last_status = clockin.SUCCESS
     account.last_message = f"{session_obj.target_date} {session_obj.kind} 已确认"
     db.add(account)
+    _close_execution(
+        db,
+        session_obj,
+        account,
+        status=clockin.SUCCESS,
+        message=f"{session_obj.target_date} {session_obj.kind} 验证通过，已由服务端记录确认",
+    )
     db.commit()
     notify(
         f"工学云 {account.label or account.phone} 打卡已确认",
@@ -304,17 +457,30 @@ def _mark_confirmed(
 def dismiss(db: Session, session_obj: VerificationSession) -> dict[str, Any]:
     if session_obj.record_confirmed:
         raise ValueError("已确认的记录不能取消")
+    account = _account(db, session_obj)
     session_obj.state = "cancelled"
     session_obj.payload_enc = ""
     session_obj.register_url_enc = ""
     session_obj.out_register_no_enc = ""
     db.add(session_obj)
+    _close_execution(
+        db,
+        session_obj,
+        account,
+        status="cancelled",
+        message=f"{session_obj.target_date} {session_obj.kind} 验证任务已取消（不影响官方记录）",
+    )
     db.commit()
     return public_view(db, session_obj)
 
 
 def auto_resume_due(db: Session, *, limit: int = 20) -> int:
-    """Scheduler hook: continue account sessions whose verification is confirmed."""
+    """Scheduler hook: continue account sessions whose verification is confirmed.
+
+    Only sessions where the *server explicitly* confirmed the verification are
+    continued. ``200 + null`` from ``queryAxdj`` is not enough: that would let
+    the scheduler spend the single continuation before the person verified.
+    """
     now = time.time()
     rows = db.scalars(
         select(VerificationSession)
@@ -323,6 +489,7 @@ def auto_resume_due(db: Session, *, limit: int = 20) -> int:
         .where(VerificationSession.resume_attempted.is_(False))
         .where(VerificationSession.verification_type == "account")
         .where(VerificationSession.out_register_no_enc != "")
+        .where(VerificationSession.verification_confirmed.is_(True))
         .order_by(VerificationSession.created_at)
         .limit(limit)
     ).all()

@@ -2,13 +2,26 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from ..models import Account, Execution
+from ..security import decrypt_secret
 
 
 def iso(value) -> str | None:
     return value.isoformat() if value else None
+
+
+def _manual_session(account: Account) -> dict[str, Any]:
+    """Decrypted copy of the pasted session (only used for its non-secret parts)."""
+    if not account.manual_session_enc:
+        return {}
+    try:
+        value = json.loads(decrypt_secret(account.manual_session_enc))
+    except (ValueError, TypeError):
+        return {}
+    return value if isinstance(value, dict) else {}
 
 
 def account_view(account: Account) -> dict[str, Any]:
@@ -18,6 +31,9 @@ def account_view(account: Account) -> dict[str, Any]:
         "owner_id": account.owner_id,
         "label": account.label or account.phone,
         "phone": account.phone,
+        "login_mode": getattr(account, "login_mode", "android") or "android",
+        "has_manual_token": bool(account.manual_session_enc),
+        "manual_user_id": str(_manual_session(account).get("userId") or ""),
         "enabled": account.enabled,
         "auto_clock_in": account.auto_clock_in,
         "auto_reports": account.auto_reports,
@@ -33,6 +49,11 @@ def account_view(account: Account) -> dict[str, Any]:
         "calendar_enabled": account.calendar_enabled,
         "report_time": account.report_time,
         "report_types": account.report_types,
+        "report_mode": account.report_mode or "manual",
+        "report_week_day": account.report_week_day or "auto",
+        "report_week_time": account.report_week_time or "17:30",
+        "report_month_day": account.report_month_day or "auto",
+        "report_month_time": account.report_month_time or "17:30",
         "mirror_attendence_time": account.mirror_attendence_time,
         "has_session": bool(account.session_enc),
         "session_updated_at": iso(account.session_updated_at),

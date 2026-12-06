@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import datetime as dt
+import json
 
 from fastapi import APIRouter, HTTPException, Query
 from sqlalchemy import select
@@ -19,6 +21,50 @@ from .presenters import account_view, execution_view
 from .schemas import AccountCreate, AccountUpdate, ClockInRequest
 
 router = APIRouter(prefix="/accounts", tags=["accounts"])
+
+
+def _user_id_from_token(token: str) -> str:
+    """Pull ``userId`` out of the JWT ``sub`` claim (no signature check needed).
+
+    The 工学云 token payload is ``{"userId":…,"loginType":…,"deviceId":…}``,
+    so a pasted token alone is enough to fill in the sign header's userId.
+    """
+    parts = str(token or "").strip().split(".")
+    if len(parts) != 3:
+        return ""
+    padded = parts[1] + "=" * (-len(parts[1]) % 4)
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(padded))
+    except Exception:  # noqa: BLE001 - a malformed JWT simply has no userId
+        return ""
+    sub = claims.get("sub")
+    return str(sub.get("userId") or "") if isinstance(sub, dict) else ""
+
+
+def _store_manual_session(
+    account: Account,
+    token: str,
+    user_id: str = "",
+    role_key: str = "student",
+) -> None:
+    """Persist a pasted token as the account's session (token 模式专用)."""
+    token = str(token or "").strip()
+    if not token:
+        account.manual_session_enc = ""
+        return
+    resolved_user = str(user_id or "").strip() or _user_id_from_token(token)
+    if not resolved_user:
+        raise HTTPException(400, "无法从 token 解出 userId，请在“用户 ID”里手动填写")
+    role = str(role_key or "student").strip() or "student"
+    session = {
+        "token": token,
+        "userId": resolved_user,
+        "roleKey": role,
+        "userType": role,
+    }
+    account.manual_session_enc = encrypt_secret(json.dumps(session, ensure_ascii=False))
+    account.session_enc = account.manual_session_enc
+    account.session_updated_at = utcnow()
 
 
 def _owned_accounts(db, user: User) -> list[Account]:
@@ -40,11 +86,16 @@ def create_account(payload: AccountCreate, user: CurrentUser, db: DbSession) -> 
         raise HTTPException(400, "指定的用户不存在")
     if db.scalar(select(Account).where(Account.phone == payload.phone, Account.owner_id == owner_id)):
         raise HTTPException(409, "该手机号已存在")
+    if payload.login_mode == "token" and not payload.manual_token.strip():
+        raise HTTPException(400, "Token 登录方式需要粘贴 token")
+    if payload.login_mode != "token" and not payload.password:
+        raise HTTPException(400, "该登录方式需要密码")
     account = Account(
         owner_id=owner_id,
         label=payload.label.strip() or payload.phone,
         phone=payload.phone.strip(),
         password_enc=encrypt_secret(payload.password),
+        login_mode=payload.login_mode,
         enabled=payload.enabled,
         auto_clock_in=payload.auto_clock_in,
         auto_reports=payload.auto_reports,
@@ -64,6 +115,10 @@ def create_account(payload: AccountCreate, user: CurrentUser, db: DbSession) -> 
         notify=payload.notify,
     )
     db.add(account)
+    if payload.login_mode == "token":
+        _store_manual_session(
+            account, payload.manual_token, payload.manual_user_id, payload.manual_role_key
+        )
     db.commit()
     db.refresh(account)
     return account_view(account)
@@ -86,6 +141,11 @@ def update_account(account_id: int, payload: AccountUpdate, user: CurrentUser, d
         }
     if "profile" in data and data["profile"] is not None:
         account.profile = {key: value for key, value in data.pop("profile").items() if value is not None}
+    manual_token = data.pop("manual_token", None)
+    manual_user_id = str(data.pop("manual_user_id", "") or "")
+    manual_role_key = str(data.pop("manual_role_key", "student") or "student")
+    if manual_token is not None and str(manual_token).strip():
+        _store_manual_session(account, manual_token, manual_user_id, manual_role_key)
     for key, value in data.items():
         if value is not None and hasattr(account, key):
             setattr(account, key, value)

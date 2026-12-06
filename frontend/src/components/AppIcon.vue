@@ -31,6 +31,8 @@ const paths: Record<string, string> = {
   info: 'M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20Zm0-14h.01M11 12h1v5h1',
   chevron: 'm9 18 6-6-6-6',
   route: 'M4 19h10a4 4 0 0 0 0-8H8a4 4 0 0 1 0-8h8m-4-3 3 3-3 3',
+  phone: 'M7 2h10a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2Zm3 17h4',
+  globe: 'M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18Zm0 0c2.6-2.6 4-5.7 4-9s-1.4-6.4-4-9c-2.6 2.6-4 5.7-4 9s1.4 6.4 4 9ZM3.2 9h17.6m-17.6 6h17.6',
 }
 
 const data = () => paths[props.name] || paths.info

@@ -69,6 +69,10 @@ class Account(Base):
     label: Mapped[str] = mapped_column(String(64), default="")
     phone: Mapped[str] = mapped_column(String(32), index=True)
     password_enc: Mapped[str] = mapped_column(Text, default="")
+    # 登录方式：android（手机端）| web（网页端）| token（手工粘贴会话，不自动登录）
+    login_mode: Mapped[str] = mapped_column(String(8), default="android")
+    # token 模式下用户粘贴的会话（Fernet 加密 JSON：token/userId/roleKey/userType）
+    manual_session_enc: Mapped[str] = mapped_column(Text, default="")
 
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     auto_clock_in: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -82,12 +86,19 @@ class Account(Base):
 
     morning_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     morning_time: Mapped[str] = mapped_column(String(5), default="08:30")
+    # --- report upload queue settings ---
+    # report_time is the daily-report upload time (kept name for compatibility).
     evening_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     evening_time: Mapped[str] = mapped_column(String(5), default="18:00")
     weekdays: Mapped[str] = mapped_column(String(16), default="1,2,3,4,5,6,7")
     calendar_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
-    report_time: Mapped[str] = mapped_column(String(5), default="21:00")
-    report_types: Mapped[str] = mapped_column(String(32), default="day")
+    report_time: Mapped[str] = mapped_column(String(5), default="18:30")
+    report_types: Mapped[str] = mapped_column(String(32), default="day,week,month")
+    report_mode: Mapped[str] = mapped_column(String(8), default="manual")  # auto | manual
+    report_week_day: Mapped[str] = mapped_column(String(8), default="auto")  # auto | 1-7 (ISO)
+    report_week_time: Mapped[str] = mapped_column(String(5), default="17:30")
+    report_month_day: Mapped[str] = mapped_column(String(12), default="auto")  # auto | last | 1-31
+    report_month_time: Mapped[str] = mapped_column(String(5), default="17:30")
 
     notify: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
 
@@ -170,7 +181,10 @@ class VerificationSession(Base):
 
 class ReportDraft(Base):
     __tablename__ = "report_drafts"
-    __table_args__ = (Index("ix_draft_account_type", "account_id", "report_type"),)
+    __table_args__ = (
+        Index("ix_draft_account_type", "account_id", "report_type"),
+        UniqueConstraint("account_id", "report_type", "period_key", name="uq_draft_period"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     account_id: Mapped[int] = mapped_column(ForeignKey("accounts.id", ondelete="CASCADE"), index=True)
@@ -184,6 +198,14 @@ class ReportDraft(Base):
     form_fields: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
     plan_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     plan_date: Mapped[str] = mapped_column(String(10), default="")
+    # Upload queue: one row per (account, report_type, period). period_key is
+    # day=YYYY-MM-DD, week=YYYY-Www (ISO), month=YYYY-MM. NULL for legacy rows.
+    period_key: Mapped[str | None] = mapped_column(String(16), nullable=True, default=None)
+    due_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    auto_upload: Mapped[bool] = mapped_column(Boolean, default=True)
+    upload_attempts: Mapped[int] = mapped_column(Integer, default=0)
+    last_attempt_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    source: Mapped[str] = mapped_column(String(12), default="")  # ai | template | manual
     status: Mapped[str] = mapped_column(String(16), default="draft")  # draft | submitted | failed
     remote_report_id: Mapped[str] = mapped_column(String(64), default="")
     error: Mapped[str] = mapped_column(String(500), default="")

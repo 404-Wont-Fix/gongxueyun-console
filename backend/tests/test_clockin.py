@@ -163,6 +163,82 @@ def test_face_link_rejects_a_notice_string():
     assert clockin.face_link("abc123").startswith("alipays://")
 
 
+def test_safe_alipay_url_only_accepts_layered_deep_links():
+    assert clockin.safe_alipay_url("alipays://platformapi/startapp?appId=1")
+    assert clockin.safe_alipay_url(" alipays://platformapi/x ") == "alipays://platformapi/x"
+    assert clockin.safe_alipay_url("alipays:platformapi/startapp?appId=1") == ""  # 无 netloc
+    assert clockin.safe_alipay_url("https://ds.alipay.com/?scheme=x") == ""
+    assert clockin.safe_alipay_url("") == ""
+    assert clockin.safe_alipay_url(None) == ""
+
+
+@pytest.mark.parametrize(
+    "register_url,out_register_no",
+    [
+        ("https://ds.alipay.com/?scheme=x", "REG-1"),   # 非 alipays
+        ("alipays:platformapi/x", "REG-1"),            # 无 netloc
+        ("alipays://platformapi/x", ""),               # 缺登记号
+        ("alipays://platformapi/x", "登记号"),          # 登记号格式非法
+        ("alipays://platformapi/x", "a" * 129),        # 登记号过长
+    ],
+)
+def test_304_rejects_unusable_registration_shapes(db, account, monkeypatch, register_url, out_register_no):
+    client, _ = _client(
+        [
+            {"code": 200, "msg": "304", "data": {"attendanceId": "a1"}},
+            {"code": 200, "data": {"registerUrl": register_url, "outRegisterNo": out_register_no}},
+        ]
+    )
+    _patch_client(monkeypatch, client)
+
+    result = clockin.submit_clock_in(db, account, "START", when=WHEN)
+    assert result.status == clockin.VERIFICATION
+    row = db.get(VerificationSession, result.session_id)
+    assert row.register_url_enc == ""
+    assert row.out_register_no_enc == ""
+    assert public_view(db, row)["has_link"] is False
+
+
+def test_public_view_drops_a_stored_non_alipay_link(db, account, monkeypatch):
+    from app.security import encrypt_secret
+
+    client, _ = _client(
+        [
+            {"code": 200, "msg": "304", "data": {"attendanceId": "a1"}},
+            {"code": 200, "data": {"registerUrl": "alipays://platformapi/x", "outRegisterNo": "REG-1"}},
+        ]
+    )
+    _patch_client(monkeypatch, client)
+    result = clockin.submit_clock_in(db, account, "START", when=WHEN)
+
+    row = db.get(VerificationSession, result.session_id)
+    row.register_url_enc = encrypt_secret("https://example.invalid/not-alipay")
+    db.add(row)
+    db.commit()
+
+    view = public_view(db, row)
+    assert view["has_link"] is False
+    assert view["link"] == ""
+    assert view["browser_link"] == ""
+    assert view["link_qr"] == ""
+
+
+def test_public_view_carries_a_qr_for_the_deep_link(db, account, monkeypatch):
+    client, _ = _client(
+        [
+            {"code": 200, "msg": "304", "data": {"attendanceId": "a1"}},
+            {"code": 200, "data": {"registerUrl": "alipays://platformapi/x", "outRegisterNo": "REG-1"}},
+        ]
+    )
+    _patch_client(monkeypatch, client)
+    result = clockin.submit_clock_in(db, account, "START", when=WHEN)
+
+    view = public_view(db, db.get(VerificationSession, result.session_id))
+    assert view["has_link"] is True
+    assert view["link_qr"].startswith("data:image/png;base64,")
+    assert view["browser_link"].startswith("https://ds.alipay.com/?scheme=")
+
+
 def test_302_solves_captcha_then_confirms_record(db, account, monkeypatch):
     client, http = _client(
         [
@@ -306,3 +382,37 @@ def test_stale_running_execution_does_not_block_forever(db, account):
     db.add(row)
     db.commit()
     assert sched._already_handled(db, account.id, DAY, "START") is True
+
+
+def test_upload_coordinates_jitter_within_radius(db, account, monkeypatch):
+    """Every upload sends the configured point plus a random offset <= 80 m."""
+    import math
+
+    client, http = _client([
+        {"code": 200, "data": {}},
+        {"code": 200, "data": [{"attendanceId": "s1", "attendenceTime": f"{DAY} 08:30:00", "type": "START"}]},
+        {"code": 200, "data": {}},
+        {"code": 200, "data": [{"attendanceId": "e1", "attendenceTime": f"{DAY} 18:00:00", "type": "END"}]},
+    ])
+    _patch_client(monkeypatch, client)
+    assert clockin.submit_clock_in(db, account, "START", when=WHEN).status == clockin.SUCCESS
+    end = dt.datetime(2026, 3, 2, 18, 0, 0)
+    assert clockin.submit_clock_in(db, account, "END", when=end).status == clockin.SUCCESS
+
+    sent = [c["body"] for c in http.calls if c["body"].get("type") in ("START", "END")]
+    assert len(sent) == 2
+    base_lat, base_lng = account.location["latitude"], account.location["longitude"]
+
+    def dist(lat, lng):
+        p1, p2 = math.radians(base_lat), math.radians(lat)
+        a = (math.sin(math.radians(lat - base_lat) / 2) ** 2
+             + math.cos(p1) * math.cos(p2) * math.sin(math.radians(lng - base_lng) / 2) ** 2)
+        return 2 * 6_371_000 * math.asin(math.sqrt(a))
+
+    points = {(b["latitude"], b["longitude"]) for b in sent}
+    assert len(points) == 2  # two uploads, two different coordinates
+    for lat, lng in points:
+        assert isinstance(lat, float) and isinstance(lng, float)
+        assert dist(lat, lng) <= 80.5  # inside the jitter budget
+    for b in sent:
+        assert b["address"] == account.location["address"]  # address never changes

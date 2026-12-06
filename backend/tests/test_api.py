@@ -261,3 +261,63 @@ def test_map_settings_roundtrip_and_masking(client, auth):
     assert client.delete("/api/settings/map", headers=auth).status_code == 200
     restored = client.get("/api/map-config", headers=auth).json()
     assert restored["geocoder"] == initial["provider"]
+
+
+def _fake_jwt(user_id: str) -> str:
+    import base64
+    import json as _json
+
+    payload = base64.urlsafe_b64encode(
+        _json.dumps({"sub": {"userId": user_id}}).encode()
+    ).decode().rstrip("=")
+    return f"eyJhbGciOiJIUzUxMiJ9.{payload}.sig"
+
+
+def test_account_token_mode_roundtrip(client, auth):
+    jwt = _fake_jwt("109188255")
+    created = client.post(
+        "/api/accounts",
+        headers=auth,
+        json={
+            "label": "Token 账号",
+            "phone": "13900001111",
+            "login_mode": "token",
+            "manual_token": jwt,
+            "location": {"address": "某市某路 2 号", "latitude": 30.1, "longitude": 120.2},
+        },
+    )
+    assert created.status_code == 201, created.text
+    account = created.json()
+    assert account["login_mode"] == "token"
+    assert account["has_manual_token"] is True
+    assert account["manual_user_id"] == "109188255"
+    assert jwt not in str(account)  # token 绝不回传
+    assert "manual_session_enc" not in account
+
+    patched = client.patch(
+        f"/api/accounts/{account['id']}",
+        headers=auth,
+        json={"manual_token": _fake_jwt("222")},
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["manual_user_id"] == "222"
+
+    assert client.delete(f"/api/accounts/{account['id']}", headers=auth).status_code == 200
+
+
+def test_account_token_mode_requires_a_token(client, auth):
+    bad = client.post(
+        "/api/accounts",
+        headers=auth,
+        json={"phone": "13900002222", "login_mode": "token", "location": {"address": "A"}},
+    )
+    assert bad.status_code == 400
+
+
+def test_account_password_mode_requires_a_password(client, auth):
+    bad = client.post(
+        "/api/accounts",
+        headers=auth,
+        json={"phone": "13900003333", "login_mode": "web", "location": {"address": "A"}},
+    )
+    assert bad.status_code == 400

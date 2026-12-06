@@ -244,6 +244,18 @@ _REPORT_SYSTEM = (
 )
 
 
+def _history_block(history: list[str] | None) -> str:
+    """前情参考：延续风格与主线，但不是照抄的素材。"""
+    if not history:
+        return ""
+    return (
+        "\n前两个月的实习日志（延续参考）：\n"
+        + "\n".join(history[:10])
+        + "\n请让本次内容延续上面日志中的项目主线与语言风格，像同一个人继续推进，"
+        "但不要照抄或重复其中的句子。\n"
+    )
+
+
 def generate_outline(
     db: Session | None,
     account: Account,
@@ -253,6 +265,7 @@ def generate_outline(
     end_date: str,
     dates: list[str],
     notes: str = "",
+    history: list[str] | None = None,
 ) -> tuple[str, list[dict[str, Any]], str]:
     """Return (title, items, source). Raises AIError when unusable."""
     if kind not in {"week", "month"}:
@@ -267,7 +280,7 @@ def generate_outline(
 周期：{start_date} 至 {end_date}
 需要覆盖的日期（只写这些天）：{', '.join(dates)}
 补充说明：{notes or '无'}
-
+{_history_block(history)}
 要求：
 1. 每一天给出一个主题 theme、2-4 条具体工作事项 tasks、一句要点 key_points。
 2. 事项要贴合岗位职责，具体到"做什么"，不要每天重复同一件事。
@@ -299,6 +312,7 @@ def write_report(
     plan_item: dict[str, Any] | None = None,
     period_items: list[dict[str, Any]] | None = None,
     recent: list[str] | None = None,
+    history: list[str] | None = None,
     notes: str = "",
 ) -> str:
     label = TYPE_LABEL.get(report_type, "报告")
@@ -320,6 +334,13 @@ def write_report(
             sections.append("本周期计划完成的工作：\n" + "\n".join(lines))
     if recent:
         sections.append("最近已经写过的内容（避免重复，不要照抄）：\n" + "\n".join(recent[:4]))
+    if history:
+        sections.append(
+            "前两个月的实习日志（延续参考）：\n"
+            + "\n".join(history[:10])
+            + "\n请延续上面日志中的项目主线与语言风格，像同一个人接着写，"
+            "但不要照抄或重复其中的句子。"
+        )
     if notes:
         sections.append(f"补充要点：{notes}")
 

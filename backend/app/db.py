@@ -72,6 +72,19 @@ def _apply_column_migrations() -> None:
         ("accounts", "calendar_enabled", "BOOLEAN DEFAULT TRUE"),
         ("report_drafts", "plan_id", "INTEGER"),
         ("report_drafts", "plan_date", "VARCHAR(10) DEFAULT ''"),
+        ("accounts", "report_mode", "VARCHAR(8) DEFAULT 'manual'"),
+        ("accounts", "report_week_day", "VARCHAR(8) DEFAULT 'auto'"),
+        ("accounts", "report_week_time", "VARCHAR(5) DEFAULT '17:30'"),
+        ("accounts", "report_month_day", "VARCHAR(12) DEFAULT 'auto'"),
+        ("accounts", "report_month_time", "VARCHAR(5) DEFAULT '17:30'"),
+        ("accounts", "login_mode", "VARCHAR(8) DEFAULT 'android'"),
+        ("accounts", "manual_session_enc", "TEXT DEFAULT ''"),
+        ("report_drafts", "period_key", "VARCHAR(16)"),
+        ("report_drafts", "due_at", "DATETIME"),
+        ("report_drafts", "auto_upload", "BOOLEAN DEFAULT TRUE"),
+        ("report_drafts", "upload_attempts", "INTEGER DEFAULT 0"),
+        ("report_drafts", "last_attempt_at", "DATETIME"),
+        ("report_drafts", "source", "VARCHAR(12) DEFAULT ''"),
     ]
     inspector = inspect(engine)
     existing_tables = set(inspector.get_table_names())

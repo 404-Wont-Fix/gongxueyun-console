@@ -32,11 +32,12 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -47,7 +48,7 @@ from ..gxy.errors import CaptchaError, CaptchaUnavailable, GxyAuthError, GxyErro
 from ..models import Account, Execution, VerificationSession, utcnow
 from ..security import decrypt_secret, encrypt_secret
 from ..settings import get_settings
-from . import runtime
+from . import geo, runtime
 from .notifier import notify
 
 logger = logging.getLogger(__name__)
@@ -69,6 +70,25 @@ CLOCK_IN_KINDS = {"START", "END", "HOLIDAY"}
 ALIPAY_FACE_DEEPLINK = (
     "alipays://platformapi/startapp?appId=2021006127602453&page=pages/index/index&query="
 )
+
+# 304 branch: the raw `registerUrl`/`outRegisterNo` returned by createAxdjk.
+# Shape rules match the upstream projects (27xk `create_alipay_clockin_verification`,
+# tangqingfeng7 `verification_sessions.create_session`): a layered `alipays://`
+# URL with a host, and an opaque registration number of `[A-Za-z0-9-]{1,128}`.
+REGISTER_NO_RE = re.compile(r"[A-Za-z0-9-]{1,128}")
+
+
+def safe_alipay_url(value: Any) -> str:
+    """Return the URL only when it is a usable ``alipays://`` deep link.
+
+    Anything else (https, bare ``alipays:`` without a host, empty) becomes "" so
+    callers can never hand a broken or spoofable link to the user.
+    """
+    url = str(value or "").strip()
+    parsed = urlsplit(url)
+    if parsed.scheme.lower() != "alipays" or not parsed.netloc:
+        return ""
+    return url
 
 
 @dataclass
@@ -125,8 +145,20 @@ def confirm_record(
     *,
     attempts: int = 3,
     delay: float = 1.5,
+    expect_id: str | None = None,
+    not_before: str | None = None,
 ) -> tuple[bool, str, str]:
     """Look for the attendance row the server actually stored.
+
+    Only a row that belongs to *this* attempt counts:
+
+    * when the response carried an ``attendanceId``, that exact id must match;
+    * otherwise the row's stamp must not be older than the attempt
+      (``not_before``, ``YYYY-MM-DD HH:MM:SS``).
+
+    Without this, an earlier record for the same slot is reported as "this
+    punch confirmed" — which is what made verification tasks disappear on their
+    own while a 10:23 attempt matched a 10:29 record.
 
     Returns ``(confirmed, server_time, state)`` where state is
     ``confirmed`` / ``missing`` / ``query_failed``.
@@ -147,10 +179,23 @@ def confirm_record(
             logger.info("attendance re-query failed (%s)", type(exc).__name__)
             continue
         for record in records:
-            if record.day == day and record.kind == kind:
-                return True, record.time, "confirmed"
+            if record.day != day or record.kind != kind:
+                continue
+            if expect_id:
+                if record.attendance_id == expect_id:
+                    return True, record.time, "confirmed"
+                continue
+            if not_before and record.time and record.time < not_before:
+                continue
+            return True, record.time, "confirmed"
         state = "missing"
     return False, "", state
+
+
+def attendance_id_of(response: GxyResponse | None) -> str:
+    """The ``attendanceId`` a save response handed back, if any."""
+    data = response.data if response is not None else None
+    return str(data.get("attendanceId") or "") if isinstance(data, dict) else ""
 
 
 def query_succeeded(response: GxyResponse) -> bool:
@@ -163,6 +208,16 @@ def query_succeeded(response: GxyResponse) -> bool:
         return False
     data = response.data
     return data is None or data is True
+
+
+def query_confirmed(response: GxyResponse) -> bool:
+    """Stricter than :func:`query_succeeded`: only an explicit ``data == true``.
+
+    ``200 + null`` only proves the query was answered, not that the person
+    finished the Alipay step, so the *automatic* paths must not treat it as
+    "verified" and continue on their own.
+    """
+    return bool(response.ok and response.data is True)
 
 
 def _mark_guard(db: Session, execution: Execution, account: Account, day: str, kind: str) -> None:
@@ -275,7 +330,9 @@ def _submit_locked(
                 plan_id=plan.plan_id,
                 kind=kind,
                 device=runtime.device_state(account),
-                location=account.location or {},
+                # Jittered around the configured point (geo.LOCATION_JITTER_M)
+                # so consecutive uploads never report identical coordinates.
+                location=geo.jitter_location(account.location or {}),
                 moment=moment,
                 replace=replace,
                 mirror_attendence_time=account.mirror_attendence_time,
@@ -296,6 +353,13 @@ def _submit_locked(
 
     # Expired token: the write was rejected, so one re-login + resend is safe.
     if response.code == 401 or (response.code not in (200,) and _is_auth_text(response.msg)):
+        if runtime.login_mode(account) == "token":
+            return _fail(
+                db,
+                account,
+                execution,
+                "token 已失效（Token 模式不会自动登录），请在账号设置里粘贴新 token",
+            )
         try:
             runtime.login_account(db, account, client)
             response = client.save_attendance(body, replace=replace, teacher=teacher)
@@ -404,7 +468,15 @@ def _interpret(
             {"verification_type": verification_type, "marker": marker, "has_link": bool(session.register_url_enc)},
         )
 
-    confirmed, server_time, state = confirm_record(db, account, client, day, kind)
+    confirmed, server_time, state = confirm_record(
+        db,
+        account,
+        client,
+        day,
+        kind,
+        expect_id=attendance_id_of(response) or None,
+        not_before=str(body.get("attendenceTime") or body.get("createTime") or "") or None,
+    )
     detail = _detail_from(response, body)
     detail["confirmation_state"] = state
     if confirmed:
@@ -471,10 +543,10 @@ def create_alipay_link(db: Session, account: Account, session_obj: VerificationS
     except Exception as exc:  # noqa: BLE001 - surfaced as "no link" in UI
         logger.info("createAxdjk unavailable for account %s: %s", account.id, type(exc).__name__)
         return
-    register_url = str(data.get("registerUrl") or "")
-    out_register_no = str(data.get("outRegisterNo") or "")
-    if not register_url.startswith("alipays://") or not out_register_no:
-        logger.info("createAxdjk response incomplete for account %s", account.id)
+    register_url = safe_alipay_url(data.get("registerUrl"))
+    out_register_no = str(data.get("outRegisterNo") or "").strip()
+    if not register_url or not REGISTER_NO_RE.fullmatch(out_register_no):
+        logger.info("createAxdjk response rejected for account %s: unusable registerUrl/outRegisterNo", account.id)
         return
     session_obj.register_url_enc = encrypt_secret(register_url)
     session_obj.out_register_no_enc = encrypt_secret(out_register_no)

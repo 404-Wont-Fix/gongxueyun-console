@@ -120,6 +120,20 @@ class SessionState:
         )
 
 
+# 网页端登录请求头（来自 p3.gongxueyun.com 抓包样本）：不带 devices/packageVersion/
+# buildNumber/codeVersion/Client_Id 这些 App 专用头，带上浏览器 UA 与站点来源。
+WEB_LOGIN_HEADERS = {
+    "user-agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0"
+    ),
+    "content-type": "application/json; charset=utf-8",
+    "accept-encoding": "gzip",
+    "origin": "https://p3.gongxueyun.com",
+    "referer": "https://p3.gongxueyun.com/",
+}
+
+
 class GxyClient:
     def __init__(
         self,
@@ -183,9 +197,14 @@ class GxyClient:
         sign_parts: list[str] | None = None,
         with_t: bool = True,
         extra_headers: Mapping[str, str] | None = None,
+        headers_override: Mapping[str, str] | None = None,
     ) -> GxyResponse:
         body: dict[str, Any] = dict(payload or {})
-        headers = self._headers(auth=auth, sign_parts=sign_parts, extra=extra_headers)
+        headers = (
+            dict(headers_override)
+            if headers_override is not None
+            else self._headers(auth=auth, sign_parts=sign_parts, extra=extra_headers)
+        )
         if with_t:
             body["t"] = aes_encrypt(str(int(time.time() * 1000)))
         url = f"{self.base_url}/{path.lstrip('/')}"
@@ -222,21 +241,21 @@ class GxyClient:
         raise _to_error(response)
 
     # ------------------------------------------------------------------- login
-    def solve_login_captcha(self, attempts: int = 3) -> str:
+    def solve_login_captcha(self, attempts: int = 3, client_uid: str | None = None) -> str:
         last: Exception | None = None
         for attempt in range(1, attempts + 1):
             try:
-                return self._solve_login_captcha_once()
+                return self._solve_login_captcha_once(client_uid=client_uid)
             except (CaptchaError, ProtocolDrift) as exc:
                 last = exc
                 logger.warning("登录验证码第 %s/%s 次失败: %s", attempt, attempts, type(exc).__name__)
                 time.sleep(0.6)
         raise CaptchaError("登录滑块验证码未通过") from last
 
-    def _solve_login_captcha_once(self) -> str:
+    def _solve_login_captcha_once(self, client_uid: str | None = None) -> str:
         challenge = self._post(
             C.CAPTCHA_GET,
-            {"clientUid": uuid.uuid1().hex, "captchaType": "blockPuzzle"},
+            {"clientUid": client_uid or uuid.uuid1().hex, "captchaType": "blockPuzzle"},
             auth=False,
             with_t=False,
         )
@@ -271,22 +290,44 @@ class GxyClient:
         system: str = "Android",
         system_version: str = "13",
         device: str = "android",
+        login_type: str = "android",
         captcha: str | None = None,
     ) -> tuple[LoginUser, GxyResponse]:
-        proof = captcha if captcha is not None else self.solve_login_captcha()
-        payload = {
+        """Log in as the mobile app (``android``) or the web console (``web``).
+
+        The two shapes differ and the server appears to keep separate session
+        slots per ``loginType``: the web login does not evict the phone session.
+        Web shape (from a captured ``p3.gongxueyun.com`` login and Huee1213):
+        six fields only, ``uuid`` is ``slider-<uuid>`` and is reused as the
+        captcha ``clientUid``, and no ``device/version/system`` keys.
+        """
+        is_web = str(login_type).strip().lower() == "web"
+        client_uid = f"slider-{uuid.uuid4()}" if is_web else uuid.uuid1().hex
+        proof = captcha if captcha is not None else self.solve_login_captcha(client_uid=client_uid)
+        payload: dict[str, Any] = {
             "phone": aes_encrypt(phone),
             "password": aes_encrypt(password),
             "captcha": proof,
-            "loginType": device,
-            "uuid": uuid.uuid1().hex,
-            "device": device,
-            "version": self.package_version,
+            "loginType": "web" if is_web else device,
+            "uuid": client_uid,
             "t": aes_encrypt(str(int(time.time() * 1000))),
-            "system": system,
-            "systemVersion": system_version,
         }
-        response = self._post(C.LOGIN, payload, auth=False, with_t=False)
+        if not is_web:
+            payload.update(
+                {
+                    "device": device,
+                    "version": self.package_version,
+                    "system": system,
+                    "systemVersion": system_version,
+                }
+            )
+        response = self._post(
+            C.LOGIN,
+            payload,
+            auth=False,
+            with_t=False,
+            headers_override=WEB_LOGIN_HEADERS if is_web else None,
+        )
         if not response.ok:
             raise _to_error(response)
 

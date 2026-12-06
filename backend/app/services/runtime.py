@@ -23,7 +23,7 @@ from ..settings import get_settings
 logger = logging.getLogger(__name__)
 
 
-class LoginRequired(RuntimeError):
+class LoginRequired(GxyError):
     """The stored session is unusable and the caller must log in first."""
 
 
@@ -35,6 +35,15 @@ class ExecutionResult:
 
 def device_state(account: Account) -> str:
     return str((account.device or {}).get("state") or "mobile")
+
+
+LOGIN_MODES = ("android", "web", "token")
+
+
+def login_mode(account: Account) -> str:
+    """Which credential channel this account uses: android / web / token."""
+    mode = str(getattr(account, "login_mode", "") or "android").strip().lower()
+    return mode if mode in LOGIN_MODES else "android"
 
 
 def device_brand(account: Account) -> str:
@@ -71,12 +80,17 @@ def persist_session(db: Session, account: Account, client: GxyClient) -> None:
 
 
 def login_account(db: Session, account: Account, client: GxyClient) -> LoginUser:
+    mode = login_mode(account)
+    if mode == "token":
+        # 手工 token 模式：永不调用登录接口，避免挤掉手机端会话。
+        return apply_manual_session(db, account, client)
     password = decrypt_secret(account.password_enc)
     user, _ = client.login(
         account.phone,
         password,
         system=device_brand(account),
         system_version=device_system_version(account),
+        login_type=mode,
     )
     persist_session(db, account, client)
     account.last_status = "logged_in"
@@ -84,6 +98,30 @@ def login_account(db: Session, account: Account, client: GxyClient) -> LoginUser
     db.add(account)
     db.commit()
     return user
+
+
+def apply_manual_session(db: Session, account: Account, client: GxyClient) -> LoginUser:
+    """Token 模式：把手工粘贴的会话装进客户端，绝不调用登录接口。
+
+    token 失效时不自动重登，只把问题抛回给操作者（去换 token），
+    这正是 keepLogin 类项目的做法。
+    """
+    if not account.manual_session_enc:
+        raise LoginRequired("Token 模式下没有可用 token，请在账号设置里粘贴 token")
+    try:
+        stored = json.loads(decrypt_secret(account.manual_session_enc))
+    except ValueError as exc:
+        raise LoginRequired("保存的 token 无法解密，请重新粘贴 token") from exc
+    client.session = SessionState.from_store(stored)
+    if not client.session.ready:
+        raise LoginRequired("token 信息不完整（缺 token / userId），请重新粘贴")
+    persist_session(db, account, client)
+    return LoginUser(
+        user_id=client.session.user_id,
+        token=client.session.token,
+        role_key=client.session.role_key,
+        user_type=client.session.user_type,
+    )
 
 
 def ensure_login(db: Session, account: Account, client: GxyClient) -> LoginUser:

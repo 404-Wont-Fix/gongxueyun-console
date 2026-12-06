@@ -10,7 +10,7 @@
 >
 > 与工学云及相关平台无隶属或合作关系。仅在获得授权、符合学校和平台规则的前提下使用。项目不提供绕过本人实名/人脸验证的能力，不保证任意学校、账号或接口版本可用。
 
-[快速部署](#快速部署docker-compose) · [本地运行](#本地运行) · [日历规则](#日历与自动排班) · [文档](#文档) · [安全与限制](#安全与限制) · [许可与免责声明](#许可与免责声明)
+[快速部署](#快速部署docker-compose) · [本地运行](#本地运行) · [日历规则](#日历与自动排班) · [文档](#文档) · [安全与限制](#安全与限制) · [致谢](#致谢与实现参考前辈栽树后人乘凉) · [许可与免责声明](#许可与免责声明)
 
 ## 能做什么
 
@@ -22,7 +22,7 @@
 | 打卡日历 | 月历展示放假/补班标记、每日预计任务、已确认/待确认/异常统计，点击日期查看安排与记录 |
 | 节假日同步 | 中国政府网 + holiday-cn + 提莫 API；启动及每日自动更新、本地缓存、来源与冲突状态可见 |
 | 地图与地址 | Leaflet 选点、WGS-84/GCJ-02 换算、地址搜索与反查、可配置底图与高德 Web 服务 Key |
-| 实习报告 | 岗位人设、周/月写作大纲、日报/周报/月报草稿；OpenAI 兼容 AI 接口与模板回退 |
+| 实习报告 | 「月规划 → 周报 → 日报」级联预生成 + 自动/手动上传闭环、一键上传、打卡式日期列表；岗位人设、AI 接口与模板回退；详见 [实习报告闭环](docs/实习报告闭环.md) |
 | 验证与日志 | 待本人验证任务、手动点选入口、执行结果、通知；提交响应与记录确认分开显示 |
 
 **“请求已提交”不等于“打卡成功”。** 系统会查询服务端考勤记录；未确认、待验证与失败分别展示。日历统计按账号、日期、打卡类型去重，不把重试次数当作完成次数。
@@ -221,18 +221,58 @@ playwright-cli run-code --filename=frontend/tests/calendar.browser.js
 - [架构设计](docs/架构设计.md)
 - [日历与自动排班](docs/日历与自动排班.md)
 - [休息/节假日打卡](docs/休息节假日打卡.md)
+- [实习报告闭环：生成 → 上传](docs/实习报告闭环.md)
 - [协议实现说明与未确认事项](docs/协议实现说明.md)
 
-## 实现参考与使用边界
+## 致谢与实现参考（前辈栽树，后人乘凉）
 
-实现参考了工学云 5.41.6 的分析记录及较新的公开实现，主要包括：
+这个项目不是从零开始的。
 
-- [tangqingfeng7/AutoCheck-in-GongXueYun](https://github.com/tangqingfeng7/AutoCheck-in-GongXueYun)
-- [27xk/gongxueyun](https://github.com/27xk/gongxueyun)
+工学云协议没有公开文档，它只能靠逆向得来；而逆向里最硬的骨头——字段集、签名顺序、加密密钥、滑块验证码怎么算、302/303/304 到底各是什么意思、支付宝验证怎么走——**前人早就啃完了**，并且大方地把结论公开在 GitHub 上。我们做的只是把散落在二十来个仓库里的结论对齐、交叉验证，再整理成一个能自托管的管理台。
 
-本独立仓库不分发 APK、反编译产物、参考仓库副本或用户运行数据。协议文档中的 `analysis/`、`APK/`、`repos/` 路径属于开发阶段的外部研究目录，并非本仓库文件。第三方项目、接口及素材的权利和许可归各自权利人所有。
+**没有这些公开的仓库，就没有这个项目。** 以下项目按“我们从它这里学到什么”整理，全部是开发期间下载到本地研读的参考实现（`repos/` 位于开发阶段的外部研究目录，**不是本仓库文件，本仓库不分发这些副本**）。
 
-请勿用于虚假考勤、伪造实习内容、绕过验证或未经授权操作他人账号。使用者需自行确认学校、平台及法律要求。公开源码不代表获得第三方平台授权。
+### 直接贡献了实现思路
+
+| 项目 | 我们从它这里学到什么 |
+| --- | --- |
+| [tangqingfeng7/AutoCheck-in-GongXueYun](https://github.com/tangqingfeng7/AutoCheck-in-GongXueYun) | 302/303/304 三分支的正确语义、验证会话表结构、**只续提一次**、必须回查考勤记录才算成功、`createAxdjk`/`queryAxdj` 配对、`ds.alipay.com` 中转链接与二维码 |
+| [27xk/gongxueyun](https://github.com/27xk/gongxueyun) | 54 键考勤载荷与签名顺序、登记号格式校验、`build_alipay_open_urls` 的回跳页设计、字段容错与预授权设计 |
+| [Huee1213/EngineeringCloudScript](https://github.com/Huee1213/EngineeringCloudScript) | **`loginType=web`**：网页端登录形态（6 字段 + `slider-` 前缀 uuid），本项目“不挤掉手机登录”的思路直接来自它 |
+| [kaka-niu/gongxueyunClockIn](https://github.com/kaka-niu/gongxueyunClockIn) | 打卡 v6 与 v5 回退、`appUuid` 复用、点选验证码处理、桌面 GUI 形态 |
+| [JiangRTTTR/gongxueyun-auto-punch-in-out](https://github.com/JiangRTTTR/gongxueyun-auto-punch-in-out) | 接口文档较完整、记录核对入口、“成功静默 + 失败告警”的通知策略 |
+| [Rensr0/AutoMoGuDingCheckIn](https://github.com/Rensr0/AutoMoGuDingCheckIn) | 打卡 v5、报告 v6、302 分支处理 |
+| [2004GIF/Auto-GongXueYun](https://github.com/2004GIF/Auto-GongXueYun) · [XuanRanDev/Auto-GongXueYun-2](https://github.com/XuanRanDev/Auto-GongXueYun-2) | `keepLogin`——直接复用抓来的 token、不调登录接口，因此不会挤掉手机会话（两者 `main.py` 完全相同） |
+| [maserpoassr/automoguding-saas](https://github.com/maserpoassr/automoguding-saas) | 完整 SaaS 部署形态（FastAPI + Vue + SQLite）；本机界面预览 `local_preview/` 即来自它 |
+| [4444TENSEI/GongXueYunPass](https://github.com/4444TENSEI/GongXueYunPass) | 登录 v6、并发打卡、PushPlus 推送（仓库已归档，作者已声明失效） |
+| [github123666/gonxueyun](https://github.com/github123666/gonxueyun) | AES PKCS5 实现与 v2 接口链路 |
+| [yunigongshang/GS_GongXueYun](https://github.com/yunigongshang/GS_GongXueYun) | 计划查询的简化写法（`{"state": ""}`）、云端函数部署思路（作者已停止维护） |
+| [YingxiaQwQ/Auto-Moguding](https://github.com/YingxiaQwQ/Auto-Moguding) | Node.js 实现，从另一个语言侧面印证了协议细节 |
+| [Hor-CN/Vite-Moguding-SDK](https://github.com/Hor-CN/Vite-Moguding-SDK) | 前端 SDK 封装方式与可选的 `loginType` 参数 |
+| [mirai-MIC/BronyaBot](https://github.com/mirai-MIC/BronyaBot) | Go 实现与协议数据结构定义、AI 接入 |
+| [lucas-core/moguding](https://github.com/lucas-core/moguding) | Java/Spring Boot + Quartz 调度架构、接口常量总表 |
+| [naichaduoyibei/moguding-solution](https://github.com/naichaduoyibei/moguding-solution) | Laravel/PHP 实现与 Server酱推送 |
+| [pys0126/moguding-py](https://github.com/pys0126/moguding-py) | 单文件 Python 实现与代理池思路 |
+| [1611973225/AutoMoGuDingCheckIn](https://github.com/1611973225/AutoMoGuDingCheckIn) | 登录 v5、带图打卡 |
+| [xc4567132/CATKA-](https://github.com/xc4567132/CATKA-) | 仅宣传页、无可运行源码；列入说明，未从中取用任何实现 |
+
+上表是**交叉验证的起点，不是照搬清单**。多数仓库停留在旧协议或已停止维护，本项目对每一处实现都回到 APK 逆向证据与真实账号实测去核对；出现分歧时以实测为准，不以任何单一仓库为准。
+
+### 逆向与协议分析
+
+没有工学云 5.41.6 APK 的逆向分析，上面所有协议细节都无从谈起（`analysis/`、`APK/` 同为外部研究目录，本仓库不分发）。特别感谢：
+
+- **blutter 及其工具链的作者们**——把 Flutter AOT 二进制还原成可读的 Dart 汇编，让“某一行到底做了什么”有据可查；
+- **REA (Reverse Engineer Anything) 的维护者**——提供类/字符串/调用点级别的结构化复核，让结论能被复现而不是靠猜；
+- 以及那些在 Issue 里**诚实写下“这个版本失效了”“还是过不了人脸”**的用户——他们的反馈让后人少踩很多坑，也让本项目对失败路径不敢含糊。
+
+### 依赖与服务
+
+FastAPI · SQLAlchemy · APScheduler · Vue 3 · Vite · Pinia · Leaflet · cryptography；节假日数据来自 [中国政府网](https://www.gov.cn/)、[NateScarlet/holiday-cn](https://github.com/NateScarlet/holiday-cn) 与 [提莫 API](https://timor.tech/)；地址与地图来自 OpenStreetMap Nominatim 与高德 Web 服务。这些依赖、服务与素材的许可、配额与条款归各自权利人所有。
+
+### 使用边界（仍然有效）
+
+请勿用于虚假考勤、伪造实习内容、绕过验证或未经授权操作他人账号。使用者需自行确认学校、平台及法律要求。公开源码不代表获得第三方平台授权。第三方项目、接口及素材的权利和许可归各自权利人所有。
 
 ## 许可与免责声明
 

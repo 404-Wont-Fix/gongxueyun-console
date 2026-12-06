@@ -5,7 +5,23 @@ import EmptyState from '../components/EmptyState.vue'
 import StatusPill from '../components/StatusPill.vue'
 import { api, type Verification } from '../api'
 import { toast } from '../lib/toast'
-import { KIND_LABEL } from '../lib/format'
+import { KIND_LABEL, statusMeta } from '../lib/format'
+
+const RESUME_LABELS: Record<string, string> = {
+  confirmed: '已确认',
+  sending: '续提中',
+  submitted_unconfirmed: '已续提，待核对',
+  rejected: '续提被拒',
+  uncertain: '续提结果未知',
+  record_query_failed: '记录查询失败',
+  context_missing: '原请求上下文缺失',
+  verification_required_again: '仍需本人验证',
+  record_seen_unconfirmed: '该时段已有记录，待本人确认',
+}
+
+function resumeLabel(value: string): string {
+  return RESUME_LABELS[value] || value
+}
 
 const sessions = ref<Verification[]>([])
 const loading = ref(true)
@@ -14,7 +30,7 @@ const points = ref<Record<string, Array<{ x: number; y: number }>>>({})
 const sizes = ref<Record<string, { w: number; h: number }>>({})
 const working = ref<string>('')
 
-const activeCount = computed(() => sessions.value.length)
+const activeCount = computed(() => sessions.value.filter((item) => item.is_open).length)
 
 function remaining(item: Verification): string {
   const ms = item.expires_at * 1000 - now.value
@@ -29,6 +45,15 @@ function typeLabel(item: Verification): string {
   if (item.verification_type === 'captcha') return '点选验证码'
   if (item.verification_type === 'face') return '人脸检测'
   return '账户安全验证'
+}
+
+function isExpired(item: Verification): boolean {
+  return item.state === 'expired' || item.expires_at * 1000 <= now.value
+}
+
+/** 首选 ds.alipay.com 中转链接：手机浏览器能拉起支付宝，微信里也不会被当成自定义协议拦掉。 */
+function openUrl(item: Verification): string {
+  return item.browser_link || item.link
 }
 
 async function load(silent = false) {
@@ -159,8 +184,17 @@ async function dismiss(item: Verification) {
 
 async function copyLink(item: Verification) {
   try {
+    await navigator.clipboard.writeText(openUrl(item))
+    toast.success('链接已复制', '发到手机后用浏览器打开，或直接扫上面的二维码')
+  } catch {
+    toast.error('复制失败', '请手动选择链接文本复制')
+  }
+}
+
+async function copyDeepLink(item: Verification) {
+  try {
     await navigator.clipboard.writeText(item.link)
-    toast.success('链接已复制', '可在手机浏览器或支付宝中打开')
+    toast.success('深链已复制', 'alipays:// 开头，仅手机上可直接拉起支付宝')
   } catch {
     toast.error('复制失败', '请手动选择链接文本复制')
   }
@@ -277,13 +311,32 @@ onBeforeUnmount(() => {
         <template v-else>
           <div v-if="item.has_link" class="link-box">
             <div class="tiny muted">官方验证入口</div>
-            <a :href="item.link" class="mono link">{{ item.browser_link || item.link }}</a>
+            <a v-if="!isExpired(item)" :href="openUrl(item)" class="mono link">{{ openUrl(item) }}</a>
+            <span v-else class="mono link muted">链接已随验证任务过期</span>
+            <div v-if="item.link_qr" class="qr-box">
+              <img :src="item.link_qr" alt="支付宝验证二维码" class="qr-img" />
+              <div class="tiny muted">
+                手机相机 / 支付宝「扫一扫」直达验证页。<br />微信、QQ 里点链接可能被拦截，推荐直接扫码。
+              </div>
+            </div>
             <div class="row" style="gap: 8px; margin-top: 6px">
-              <a :href="item.browser_link || item.link" target="_blank" rel="noopener" class="btn btn-sm btn-primary">
+              <a
+                v-if="!isExpired(item)"
+                :href="openUrl(item)"
+                target="_blank"
+                rel="noopener"
+                class="btn btn-sm btn-primary"
+              >
                 <AppIcon name="external" :size="14" />打开支付宝
               </a>
-              <button class="btn btn-sm" @click="copyLink(item)"><AppIcon name="copy" :size="14" />复制链接</button>
+              <button class="btn btn-sm" :disabled="isExpired(item)" @click="copyLink(item)">
+                <AppIcon name="copy" :size="14" />复制链接
+              </button>
+              <button class="btn btn-sm btn-ghost" :disabled="isExpired(item)" @click="copyDeepLink(item)">
+                复制深链
+              </button>
             </div>
+            <p v-if="isExpired(item)" class="tiny muted">验证任务已过期，请重新发起打卡生成新的验证入口。</p>
           </div>
           <div v-else class="hint-box">
             <AppIcon name="info" :size="16" />
@@ -293,7 +346,7 @@ onBeforeUnmount(() => {
             </span>
           </div>
 
-          <div class="row wrap" style="gap: 8px">
+          <div class="row wrap" style="gap: 8px" v-if="item.is_open">
             <button class="btn btn-sm btn-primary" :disabled="working === item.id || !item.can_resume" @click="confirm(item)">
               <span v-if="working === item.id" class="spin"><AppIcon name="refresh" :size="14" /></span>
               <AppIcon v-else name="check" :size="14" />我已完成验证
@@ -314,8 +367,12 @@ onBeforeUnmount(() => {
         >
           <span v-if="item.verification_confirmed" class="badge success"><span class="dot" />官方验证已确认</span>
           <span v-if="item.resume_attempted" class="badge muted">已续提一次</span>
-          <span v-if="item.resume_state" class="badge muted">{{ item.resume_state }}</span>
+          <span v-if="item.resume_state" class="badge muted">{{ resumeLabel(item.resume_state) }}</span>
           <span v-if="item.server_time" class="tiny muted">记录时间 {{ item.server_time }}</span>
+        </div>
+        <div v-if="!item.is_open" class="closed-note">
+          <AppIcon name="info" :size="15" />
+          <span>任务已结束（{{ statusMeta(item.state).label }}），保留在这里供你回看；需要再验证请重新发起一次打卡。</span>
         </div>
       </article>
     </div>
@@ -397,8 +454,20 @@ onBeforeUnmount(() => {
   color: var(--primary-600);
   word-break: break-all;
   font-size: 11.5px;
-  max-height: 52px;
-  overflow: hidden;
+}
+.qr-box {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  margin-top: 8px;
+}
+.qr-img {
+  width: 116px;
+  height: 116px;
+  flex: none;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: #fff;
 }
 .v-foot {
   display: flex;
@@ -409,5 +478,21 @@ onBeforeUnmount(() => {
   border-top: 1px dashed var(--line);
   margin-top: 2px;
   padding-top: 10px;
+}
+.closed-note {
+  display: flex;
+  gap: 9px;
+  align-items: flex-start;
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: var(--surface-2);
+  border: 1px dashed var(--line-strong);
+  font-size: 11.5px;
+  line-height: 1.7;
+  color: var(--muted);
+}
+.closed-note svg {
+  flex: none;
+  margin-top: 2px;
 }
 </style>

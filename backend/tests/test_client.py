@@ -105,6 +105,40 @@ def test_login_builds_the_ten_field_body() -> None:
     )
 
 
+def test_web_login_uses_the_six_field_web_shape() -> None:
+    client, http = _client(_login_responses())
+    user, _ = client.login("13800138000", "secret-pass", login_type="web")
+
+    assert user.user_id == "u-1"
+    captcha_call, _check_call, login_call = http.calls
+    body = login_call["body"]
+    assert set(body) == {"phone", "password", "captcha", "loginType", "uuid", "t"}
+    assert body["loginType"] == "web"
+    assert body["uuid"].startswith("slider-")
+    # 滑块 clientUid 与登录 uuid 是同一个，服务端靠它对上“哪一次滑块”
+    assert captcha_call["body"]["clientUid"] == body["uuid"]
+    # 网页端请求头：不带 App 专用头，带上浏览器 UA 与站点来源
+    headers = login_call["headers"]
+    for key in ("devices", "packageVersion", "buildNumber", "codeVersion", "Client_Id"):
+        assert key not in headers
+    assert headers["origin"] == "https://p3.gongxueyun.com"
+    assert headers["referer"] == "https://p3.gongxueyun.com/"
+
+
+def test_android_login_still_uses_the_ten_field_shape() -> None:
+    client, http = _client(_login_responses())
+    client.login("13800138000", "secret-pass", login_type="android")
+
+    body = http.calls[2]["body"]
+    assert set(body) == {
+        "phone", "password", "captcha", "loginType", "uuid",
+        "device", "version", "t", "system", "systemVersion",
+    }
+    assert body["loginType"] == "android"
+    assert not body["uuid"].startswith("slider-")
+    assert http.calls[2]["headers"]["Client_Id"]
+
+
 def test_login_failure_raises_business_error() -> None:
     responses = _login_responses()
     responses[-1] = {"code": 500, "msg": "账号或密码错误"}

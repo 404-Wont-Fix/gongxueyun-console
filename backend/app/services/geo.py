@@ -13,10 +13,11 @@ from __future__ import annotations
 
 import logging
 import math
+import random
 import threading
 import time
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, Mapping
 
 import requests
 from sqlalchemy.orm import Session
@@ -221,6 +222,59 @@ def convert(lat: float, lng: float, source: str, target: str) -> tuple[float, fl
     if source == "gcj02" and target == "wgs84":
         return gcj02_to_wgs84(lat, lng)
     raise GeoError(f"不支持的坐标转换：{source} → {target}")
+
+
+# ------------------------------------------------------- location jitter
+# The reported position must not be byte-identical on every upload, so every
+# attendance payload carries the configured point plus a random offset.
+LOCATION_JITTER_M = 80.0
+_METERS_PER_DEGREE = 111_320.0
+
+
+def jitter_latlng(
+    lat: float,
+    lng: float,
+    radius_m: float = LOCATION_JITTER_M,
+    rng: random.Random | None = None,
+) -> tuple[float, float]:
+    """Random point within ``radius_m`` metres of ``(lat, lng)``.
+
+    The offset is uniform inside the disc (all directions, denser towards the
+    centre) and the result keeps ~0.1 m precision, i.e. realistic phone-GPS
+    coordinates.  ``rng`` is injectable for tests.
+    """
+    rnd = rng or random
+    angle = rnd.uniform(0.0, 2.0 * math.pi)
+    distance = radius_m * math.sqrt(rnd.random())
+    cos_lat = max(abs(math.cos(math.radians(lat))), 1e-6)
+    d_lat = distance * math.cos(angle) / _METERS_PER_DEGREE
+    d_lng = distance * math.sin(angle) / (_METERS_PER_DEGREE * cos_lat)
+    return round(lat + d_lat, 6), round(lng + d_lng, 6)
+
+
+def jitter_location(
+    location: Mapping[str, Any] | None,
+    radius_m: float = LOCATION_JITTER_M,
+    rng: random.Random | None = None,
+) -> dict[str, Any]:
+    """Copy of ``location`` with ``latitude``/``longitude`` jittered.
+
+    Every attendance upload passes through here so the coordinates differ on
+    every send while the address and the rest of the profile stay untouched.
+    Locations without usable coordinates are returned unchanged.
+    """
+    data = dict(location or {})
+    try:
+        lat = float(data.get("latitude"))
+        lng = float(data.get("longitude"))
+    except (TypeError, ValueError):
+        return data
+    new_lat, new_lng = jitter_latlng(lat, lng, radius_m, rng=rng)
+    if isinstance(data.get("latitude"), str) or isinstance(data.get("longitude"), str):
+        data["latitude"], data["longitude"] = str(new_lat), str(new_lng)
+    else:
+        data["latitude"], data["longitude"] = new_lat, new_lng
+    return data
 
 
 # ------------------------------------------------------------- map config

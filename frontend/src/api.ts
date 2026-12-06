@@ -23,6 +23,9 @@ export interface Account {
   owner_id: number
   label: string
   phone: string
+  login_mode: 'android' | 'web' | 'token'
+  has_manual_token: boolean
+  manual_user_id: string
   enabled: boolean
   auto_clock_in: boolean
   auto_reports: boolean
@@ -38,6 +41,11 @@ export interface Account {
   calendar_enabled: boolean
   report_time: string
   report_types: string
+  report_mode: 'auto' | 'manual'
+  report_week_day: string
+  report_week_time: string
+  report_month_day: string
+  report_month_time: string
   mirror_attendence_time: boolean
   has_session: boolean
   session_updated_at: string | null
@@ -86,6 +94,8 @@ export interface Verification {
   has_link: boolean
   link: string
   browser_link: string
+  link_qr: string
+  is_open: boolean
   captcha: { image: string; words: string[]; ready: boolean } | null
   note: string
   can_resume: boolean
@@ -153,6 +163,11 @@ export interface ReportDraft {
   period_end: string
   yearmonth: string
   weeks: string
+  period_key: string
+  due_at: string | null
+  auto_upload: boolean
+  upload_attempts: number
+  source: string
   status: 'draft' | 'submitted' | 'failed'
   remote_report_id: string
   error: string
@@ -161,6 +176,31 @@ export interface ReportDraft {
   form_fields: Array<Record<string, unknown>>
   plan_id: number | null
   plan_date: string
+}
+
+export interface ReportSubmitResult {
+  status: string
+  message?: string
+  report_type?: string
+  draft?: ReportDraft
+}
+
+export interface ReportCycleStatus {
+  month: string
+  total: number
+  submitted: number
+  remaining: number
+  complete: boolean
+  next_month: string
+}
+
+export interface ReportCycleResult {
+  month: string
+  step: string
+  plan: { created: boolean; plan: WritingPlan } | null
+  generated: ReportDraft[]
+  reused: ReportDraft[]
+  locked: ReportDraft[]
 }
 
 export interface PlanItem {
@@ -330,7 +370,7 @@ export const api = {
 
   reports: (id: number, type: string) =>
     request<{ type: string; items: Array<Record<string, unknown>> }>(`/accounts/${id}/reports?type=${type}`),
-  drafts: (id: number) => request<ReportDraft[]>(`/accounts/${id}/drafts`),
+  drafts: (id: number) => request<ReportDraft[]>(`/accounts/${id}/drafts?limit=500`),
   createDraft: (id: number, body: { report_type: string; day?: string; notes?: string; use_ai?: boolean }) =>
     request<ReportDraft>(`/accounts/${id}/drafts`, { method: 'POST', body: JSON.stringify(body) }),
   updateDraft: (id: number, body: { title?: string; content?: string }) =>
@@ -338,6 +378,17 @@ export const api = {
   submitDraft: (id: number) =>
     request<{ status: string; message: string; draft: ReportDraft }>(`/drafts/${id}/submit`, { method: 'POST' }),
   deleteDraft: (id: number) => request<{ message: string }>(`/drafts/${id}`, { method: 'DELETE' }),
+  regenerateDraft: (id: number) => request<ReportDraft>(`/drafts/${id}/regenerate`, { method: 'POST' }),
+  generateCycle: (
+    id: number,
+    body: { month?: string; step?: 'all' | 'plan' | 'weeks' | 'days'; force?: boolean; use_ai?: boolean },
+  ) => request<ReportCycleResult>(`/accounts/${id}/reports/generate-cycle`, { method: 'POST', body: JSON.stringify(body) }),
+  cycleStatus: (id: number) => request<ReportCycleStatus>(`/accounts/${id}/reports/cycle-status`),
+  uploadNow: (id: number, body: { type: 'day' | 'week' | 'month' | 'all'; include_overdue?: boolean }) =>
+    request<{ results: ReportSubmitResult[] }>(`/accounts/${id}/reports/upload-now`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
 
   plans: (accountId: number) => request<WritingPlan[]>(`/accounts/${accountId}/plans`),
   createPlan: (accountId: number, body: { kind: 'week' | 'month'; start_date?: string; notes?: string; use_ai?: boolean }) =>

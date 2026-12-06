@@ -9,10 +9,10 @@ from sqlalchemy import select
 
 from ..gxy.errors import GxyError
 from ..models import ReportDraft
-from ..services import reports, runtime
+from ..services import report_pipeline, reports, runtime
 from ..settings import get_settings
 from .deps import CurrentUser, DbSession, account_for_user
-from .schemas import ReportDraftRequest, ReportDraftUpdate
+from .schemas import ReportCycleRequest, ReportDraftRequest, ReportDraftUpdate, ReportUploadNowRequest
 
 router = APIRouter(tags=["reports"])
 
@@ -66,9 +66,11 @@ def list_weeks(account_id: int, user: CurrentUser, db: DbSession) -> dict:
 
 
 @router.get("/accounts/{account_id}/drafts")
-def list_drafts(account_id: int, user: CurrentUser, db: DbSession) -> list[dict]:
+def list_drafts(
+    account_id: int, user: CurrentUser, db: DbSession, limit: int = Query(default=200, le=500)
+) -> list[dict]:
     account = account_for_user(db, user, account_id)
-    return reports.list_drafts(db, account.id)
+    return reports.list_drafts(db, account.id, limit=limit)
 
 
 @router.post("/accounts/{account_id}/drafts", status_code=201)
@@ -108,6 +110,56 @@ def submit_draft(draft_id: int, user: CurrentUser, db: DbSession) -> dict:
         raise HTTPException(400, "正文不能为空")
     result = reports.submit_draft(db, draft)
     return result
+
+
+@router.post("/accounts/{account_id}/reports/generate-cycle")
+def generate_cycle(
+    account_id: int, payload: ReportCycleRequest, user: CurrentUser, db: DbSession
+) -> dict:
+    """Run the generate cascade. The wizard calls it per step (plan/weeks/days)."""
+    account = account_for_user(db, user, account_id)
+    month = dt.date.fromisoformat(f"{payload.month}-01") if payload.month else None
+    try:
+        return report_pipeline.ensure_cycle(
+            db, account, month=month, step=payload.step, force=payload.force, use_ai=payload.use_ai
+        )
+    except (GxyError, ValueError) as exc:
+        raise HTTPException(400, runtime.safe_error_message(exc)) from exc
+
+
+@router.get("/accounts/{account_id}/reports/cycle-status")
+def reports_cycle_status(account_id: int, user: CurrentUser, db: DbSession) -> dict:
+    """Queue rollover view: used-up batch + the month the next batch covers."""
+    account = account_for_user(db, user, account_id)
+    return reports.cycle_status(db, account)
+
+
+@router.post("/accounts/{account_id}/reports/upload-now")
+def upload_reports_now(
+    account_id: int, payload: ReportUploadNowRequest, user: CurrentUser, db: DbSession
+) -> dict:
+    """Quick buttons: upload due/current drafts of a type (includes failed retries)."""
+    account = account_for_user(db, user, account_id)
+    types = ["day", "week", "month"] if payload.type == "all" else [payload.type]
+    try:
+        results = reports.upload_now(db, account, types, include_overdue=payload.include_overdue)
+    except (GxyError, ValueError) as exc:
+        raise HTTPException(400, runtime.safe_error_message(exc)) from exc
+    return {"results": results}
+
+
+@router.post("/drafts/{draft_id}/regenerate")
+def regenerate_draft(draft_id: int, user: CurrentUser, db: DbSession) -> dict:
+    draft = _draft_for_user(db, user, draft_id)
+    if draft.status == "submitted":
+        raise HTTPException(409, "已上传的报告不能重新生成")
+    account = account_for_user(db, user, draft.account_id)
+    day = dt.date.fromisoformat(draft.period_start or f"{dt.date.today():%Y-%m-%d}")
+    try:
+        updated = reports.build_draft(db, account, report_type=draft.report_type, day=day, use_ai=True)
+    except (GxyError, ValueError) as exc:
+        raise HTTPException(400, runtime.safe_error_message(exc)) from exc
+    return reports.draft_view(updated)
 
 
 @router.delete("/drafts/{draft_id}")

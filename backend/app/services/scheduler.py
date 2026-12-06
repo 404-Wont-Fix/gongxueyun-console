@@ -12,6 +12,7 @@ import datetime as dt
 import logging
 import random
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -23,7 +24,7 @@ from sqlalchemy.orm import Session
 from ..db import SessionLocal
 from ..models import Account, Execution, VerificationSession
 from ..settings import get_settings
-from . import clockin, reports, verifications
+from . import clockin, report_pipeline, reports, verifications
 from .holidays import day_schedule
 from .notifier import notify
 
@@ -51,6 +52,9 @@ def _due(now: dt.datetime, hhmm: str, window_minutes: int = WINDOW_MINUTES) -> b
 def _weekday_ok(account: Account, day: dt.date) -> bool:
     allowed = {item.strip() for item in (account.weekdays or "").split(",") if item.strip()}
     return not allowed or str(day.isoweekday()) in allowed
+
+
+CYCLE_INTERVAL_SECONDS = 1800  # how often each account's generate cycle may run
 
 
 def _already_handled(db: Session, account_id: int, day: str, kind: str) -> bool:
@@ -95,6 +99,7 @@ class AppScheduler:
         self._inflight: set[str] = set()
         self._lock = threading.Lock()
         self._last_summary_day = ""
+        self._cycle_last: dict[int, float] = {}
 
     # ------------------------------------------------------------------ public
     def start(self) -> None:
@@ -136,12 +141,21 @@ class AppScheduler:
                 for account in accounts:
                     if account.auto_clock_in:
                         self._plan_clock_ins(db, account, now)
-                    if account.auto_reports and _weekday_ok(account, day) and _due(now, account.report_time, 90):
-                        self._submit(
-                            f"report:{account.id}",
-                            account.id,
-                            lambda a=account: self._run_reports(a.id, day),
-                        )
+                    if account.auto_reports:
+                        # Generation is decoupled from upload: keep the queue
+                        # filled (idempotent, throttled), then upload when due.
+                        if self._cycle_due(account.id):
+                            self._submit(
+                                f"cycle:{account.id}",
+                                account.id,
+                                lambda a=account: self._run_generation(a.id),
+                            )
+                        if reports.due_queue(db, account, now):
+                            self._submit(
+                                f"report:{account.id}",
+                                account.id,
+                                lambda a=account, n=now: self._run_reports(a.id, n),
+                            )
                 try:
                     verifications.poll_active_sessions(db)
                     verifications.auto_resume_due(db)
@@ -209,16 +223,45 @@ class AppScheduler:
             logger.info("scheduled clock-in %s %s", account_id, kind)
             clockin.submit_clock_in(db, account, kind, trigger="schedule")
 
-    def _run_reports(self, account_id: int, day: dt.date) -> None:
+    def _cycle_due(self, account_id: int) -> bool:
+        """Throttled generation trigger: right away, then every ~30 minutes."""
+        now_mono = time.monotonic()
+        last = self._cycle_last.get(account_id)
+        if last is not None and now_mono - last < CYCLE_INTERVAL_SECONDS:
+            return False
+        self._cycle_last[account_id] = now_mono
+        return True
+
+    def _run_generation(self, account_id: int) -> None:
         with SessionLocal() as db:
             account = db.get(Account, account_id)
-            if account is None or not account.enabled:
+            if account is None or not account.enabled or not account.auto_reports:
                 return
+            try:
+                summary = report_pipeline.ensure_cycle(db, account, step="all")
+                if summary["generated"]:
+                    logger.info("report cycle %s: generated %d", account_id, len(summary["generated"]))
+                rolled = report_pipeline.rollover_if_complete(db, account)
+                if rolled and rolled["generated"]:
+                    logger.info(
+                        "report cycle %s: rolled over to %s, generated %d",
+                        account_id, rolled["month"], len(rolled["generated"]),
+                    )
+            except Exception as exc:  # noqa: BLE001 - keep the scheduler alive
+                logger.warning("report cycle failed for %s: %s", account_id, type(exc).__name__)
+
+    def _run_reports(self, account_id: int, now: dt.datetime) -> None:
+        with SessionLocal() as db:
+            account = db.get(Account, account_id)
+            if account is None or not account.enabled or not account.auto_reports:
+                return
+            outcome = reports.run_due_queue(db, account, now)
             counts: dict[str, int] = {}
-            for result in reports.auto_reports_due(db, account, day):
-                counts[result.get("status", "unknown")] = counts.get(result.get("status", "unknown"), 0) + 1
+            for result in outcome["results"]:
+                status = result.get("status", "unknown")
+                counts[status] = counts.get(status, 0) + 1
             if counts:
-                logger.info("scheduled reports for %s: %s", account_id, counts)
+                logger.info("report queue for %s (%s): %s", account_id, outcome["mode"], counts)
 
     def daily_summary(self) -> None:
         today = dt.datetime.now(self.settings.tz).date().isoformat()

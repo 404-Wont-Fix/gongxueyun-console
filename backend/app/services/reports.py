@@ -27,13 +27,15 @@ from ..gxy.constants import REPORT_FORM_TYPES
 from ..gxy.errors import GxyError
 from ..models import Account, ReportDraft, utcnow
 from ..settings import get_settings
-from . import ai, plans, runtime
+from . import ai, holidays, plans, runtime
 from .notifier import notify
 
 logger = logging.getLogger(__name__)
 
 TYPE_LABELS = {"day": "日报", "week": "周报", "month": "月报", "summary": "总结"}
 PERIOD_FMT = "%Y-%m-%d"
+QUEUE_WINDOW = dt.timedelta(minutes=90)  # auto-upload window after due_at
+CATCHUP_WINDOW = dt.timedelta(hours=24)  # never-attempted drafts missed by downtime
 
 
 def _client(db: Session, account: Account) -> GxyClient:
@@ -72,6 +74,76 @@ def month_bounds(day: dt.date) -> tuple[str, str]:
     return f"{first:%Y-%m-%d}", f"{last:%Y-%m-%d}"
 
 
+def period_key_for(report_type: str, day: dt.date) -> str:
+    """Stable per-period dedup key: day=YYYY-MM-DD, week=ISO YYYY-Www, month=YYYY-MM."""
+    if report_type == "week":
+        iso = day.isocalendar()
+        return f"{iso.year}-W{iso.week:02d}"
+    if report_type == "month":
+        return f"{day:%Y-%m}"
+    return f"{day:%Y-%m-%d}"
+
+
+def _is_working(db: Session, account: Account, day: dt.date) -> bool:
+    """Working day = not marked holiday/skip by weekdays + holiday calendar.
+
+    When the yearly calendar is not ready yet (mode ``unknown``) we fall back to
+    the account's weekly pattern instead of treating every day as working.
+    """
+    mode = holidays.day_schedule(db, account, day).get("mode")
+    if mode in {"holiday", "skip"}:
+        return False
+    if mode == "work":
+        return True
+    allowed = {item.strip() for item in (account.weekdays or "").split(",") if item.strip()}
+    return not allowed or str(day.isoweekday()) in allowed
+
+
+def _last_working_day(db: Session, account: Account, candidates: list[dt.date]) -> dt.date:
+    for day in reversed(candidates):
+        if _is_working(db, account, day):
+            return day
+    return candidates[-1]
+
+
+def _week_dates(day: dt.date) -> list[dt.date]:
+    start = day - dt.timedelta(days=day.weekday())
+    return [start + dt.timedelta(days=index) for index in range(7)]
+
+
+def due_at_for(db: Session, account: Account, report_type: str, day: dt.date) -> dt.datetime:
+    """Upload moment for one queued report (stored as aware UTC)."""
+    local_tz = get_settings().tz
+
+    def at(target: dt.date, hhmm: str) -> dt.datetime:
+        try:
+            hour, minute = (int(part) for part in (hhmm or "00:00").split(":", 1))
+        except ValueError:
+            hour, minute = 0, 0
+        return dt.datetime(target.year, target.month, target.day, hour, minute, tzinfo=local_tz).astimezone(dt.timezone.utc)
+
+    if report_type == "week":
+        week = _week_dates(day)
+        target = _last_working_day(db, account, week)
+        raw = (account.report_week_day or "auto").strip()
+        if raw != "auto" and raw.isdigit():
+            target = next((item for item in week if item.isoweekday() == int(raw)), target)
+        return at(target, account.report_week_time or "17:30")
+    if report_type == "month":
+        start_s, end_s = month_bounds(day)
+        start_d, end_d = dt.date.fromisoformat(start_s), dt.date.fromisoformat(end_s)
+        month_days = [start_d + dt.timedelta(days=index) for index in range((end_d - start_d).days + 1)]
+        raw = (account.report_month_day or "auto").strip()
+        if raw == "last":
+            target = month_days[-1]
+        elif raw.isdigit():
+            target = month_days[min(int(raw), len(month_days)) - 1]
+        else:
+            target = _last_working_day(db, account, month_days)
+        return at(target, account.report_month_time or "17:30")
+    return at(day, account.report_time or "18:30")
+
+
 def _draft_period(day: dt.date, report_type: str) -> tuple[str, str, str, str]:
     """(period_start, period_end, weeks, yearmonth) for the draft record."""
     if report_type == "day":
@@ -98,18 +170,30 @@ def _request_period(day: dt.date, report_type: str, weeks_label: str) -> dict[st
     return {}
 
 
-def _next_week_label(client: GxyClient, plan_id: str) -> str:
-    """Continue the weekly numbering the account already uses."""
-    try:
-        items = client.list_reports(report_type="week", plan_id=plan_id) or []
-    except GxyError:
-        return ""
+def _next_week_label(db: Session, account: Account, client: GxyClient | None = None, plan_id: str = "") -> str:
+    """Continue the weekly numbering the account already uses.
+
+    Local drafts count too, so bulk generation assigns 第N周 in order instead of
+    reusing the remote list's last number for every week of the cycle.
+    """
     last = 0
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        raw = str(item.get("weeks") or "")
-        digits = "".join(ch for ch in raw if ch.isdigit())
+    if client is not None and plan_id:
+        try:
+            items = client.list_reports(report_type="week", plan_id=plan_id) or []
+        except GxyError:
+            items = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            digits = "".join(ch for ch in str(item.get("weeks") or "") if ch.isdigit())
+            if digits:
+                last = max(last, int(digits))
+    for row in db.scalars(
+        select(ReportDraft)
+        .where(ReportDraft.account_id == account.id)
+        .where(ReportDraft.report_type == "week")
+    ).all():
+        digits = "".join(ch for ch in (row.weeks or "") if ch.isdigit())
         if digits:
             last = max(last, int(digits))
     return f"第{last + 1}周"
@@ -157,6 +241,85 @@ def _template(
     return "\n\n".join(sections)
 
 
+def _shift_month(day: dt.date, delta: int) -> dt.date:
+    total = day.year * 12 + day.month - 1 + delta
+    return dt.date(total // 12, total % 12 + 1, 1)
+
+
+def history_context(
+    db: Session, account: Account, month: dt.date, *, months: int = 2
+) -> list[str]:
+    """Submitted log excerpts from the ``months`` months before ``month``.
+
+    The "前情" reference for fresh generation: new logs continue the same
+    project lines and tone instead of starting from scratch.  Only submitted
+    drafts count (that is what the school has actually seen) and the excerpt
+    sizes are bounded so the AI prompt stays small.
+    """
+    first = month.replace(day=1)
+    start = _shift_month(first, -months)
+    end = first - dt.timedelta(days=1)
+    rows = db.scalars(
+        select(ReportDraft)
+        .where(ReportDraft.account_id == account.id)
+        .where(ReportDraft.status == "submitted")
+        .where(ReportDraft.period_start != "")
+        .where(ReportDraft.period_start >= start.isoformat())
+        .where(ReportDraft.period_start <= end.isoformat())
+        .order_by(ReportDraft.period_start, ReportDraft.report_type)
+    ).all()
+    out: list[str] = []
+    for row in rows:
+        if row.report_type not in {"week", "month"}:
+            continue
+        excerpt = (row.content or "").strip().replace("\n", " ")[:220]
+        out.append(
+            f"【{row.period_start[:10]} {TYPE_LABELS.get(row.report_type, '')}】{row.title}：{excerpt}"
+        )
+    for row in [item for item in rows if item.report_type == "day"][-5:]:
+        excerpt = (row.content or "").strip().replace("\n", " ")[:120]
+        out.append(f"【{row.period_start[:10]} 日报】{excerpt}")
+    return out[-14:]
+
+
+def cycle_status(db: Session, account: Account) -> dict[str, Any]:
+    """Rollover view of the draft queue: has the batch been used up yet?
+
+    ``complete`` means every generated draft is submitted (the upload queue is
+    empty) — the moment to roll over to ``next_month``: the month after the
+    latest one with drafts (the current month when there are no drafts yet).
+    """
+
+    def bucket(row: ReportDraft) -> str:
+        stamp = (row.period_start or "")[:7]
+        if len(stamp) == 7:
+            return stamp
+        return f"{row.created_at:%Y-%m}" if row.created_at else ""
+
+    rows = list(db.scalars(select(ReportDraft).where(ReportDraft.account_id == account.id)).all())
+    months = sorted({bucket(row) for row in rows if bucket(row)})
+    if not months:
+        today = dt.datetime.now(get_settings().tz).date()
+        current = f"{today:%Y-%m}"
+        return {
+            "month": current,
+            "total": 0,
+            "submitted": 0,
+            "remaining": 0,
+            "complete": False,
+            "next_month": current,
+        }
+    submitted = sum(1 for row in rows if row.status == "submitted")
+    return {
+        "month": months[-1],
+        "total": len(rows),
+        "submitted": submitted,
+        "remaining": len(rows) - submitted,
+        "complete": submitted == len(rows),
+        "next_month": f"{_shift_month(dt.date.fromisoformat(f'{months[-1]}-01'), 1):%Y-%m}",
+    }
+
+
 def build_draft(
     db: Session,
     account: Account,
@@ -170,8 +333,19 @@ def build_draft(
     if report_type not in REPORT_FORM_TYPES:
         raise ValueError("报告类型只能是 day/week/month/summary")
 
+    period_key = period_key_for(report_type, day)
+    existing = db.scalar(
+        select(ReportDraft)
+        .where(ReportDraft.account_id == account.id)
+        .where(ReportDraft.report_type == report_type)
+        .where(ReportDraft.period_key == period_key)
+    )
+    if existing is not None and existing.status == "submitted":
+        raise ValueError("本期报告已上传，不能重新生成")
+
     weeks_label = ""
     form_fields: list[dict[str, Any]] = []
+    plan_id = ""
     try:
         if client is None:
             # Never trigger a full login + captcha just to fetch optional form
@@ -182,8 +356,6 @@ def build_draft(
                 raise ValueError("尚未登录，跳过学校表单获取")
             client = _client(db, account)
         plan_id = _plan_id(db, account, client)
-        if report_type == "week":
-            weeks_label = _next_week_label(client, plan_id)
         # Fetch the school's dynamic form so the draft can be reviewed/filled.
         # We do not blindly fill values (27xk writes "b" into every field); an
         # unfilled required field is visible to the user before submission.
@@ -192,8 +364,13 @@ def build_draft(
         if isinstance(raw_fields, list):
             form_fields = [dict(item) for item in raw_fields if isinstance(item, dict)]
     except (GxyError, ValueError):
-        weeks_label = weeks_label or ""
         form_fields = []
+    if report_type == "week":
+        weeks_label = _next_week_label(db, account, client if isinstance(client, GxyClient) else None, plan_id)
+        if existing is not None and existing.weeks:
+            weeks_label = existing.weeks
+
+    source = "template"
 
     content: str | None = None
     start, end, _weeks, yearmonth = _draft_period(day, report_type)
@@ -222,27 +399,30 @@ def build_draft(
                 plan_item=plan_item,
                 period_items=period_items,
                 recent=recent,
+                history=history_context(db, account, day),
                 notes=notes,
             )
+            source = "ai"
         except ai.AIError as exc:
             logger.info("AI report generation fell back to template: %s", str(exc)[:120])
     if not content:
         content = _template(account, report_type, day, notes, plan_item)
 
-    draft = ReportDraft(
-        account_id=account.id,
-        report_type=report_type,
-        title=report_title(report_type, day, weeks_label),
-        content=content,
-        period_start=start,
-        period_end=end,
-        weeks=weeks_label,
-        yearmonth=yearmonth,
-        form_fields=form_fields,
-        plan_id=plan.id if plan else None,
-        plan_date=day.isoformat() if plan_item else "",
-        status="draft",
-    )
+    draft = existing or ReportDraft(account_id=account.id, report_type=report_type)
+    draft.title = report_title(report_type, day, weeks_label)
+    draft.content = content
+    draft.period_start = start
+    draft.period_end = end
+    draft.weeks = weeks_label
+    draft.yearmonth = yearmonth
+    draft.form_fields = form_fields
+    draft.plan_id = plan.id if plan else None
+    draft.plan_date = day.isoformat() if plan_item else ""
+    draft.period_key = period_key
+    draft.due_at = due_at_for(db, account, report_type, day)
+    draft.source = source
+    draft.status = "draft"
+    draft.error = ""
     db.add(draft)
     db.commit()
     db.refresh(draft)
@@ -260,6 +440,11 @@ def draft_view(draft: ReportDraft) -> dict[str, Any]:
         "period_end": draft.period_end,
         "yearmonth": draft.yearmonth,
         "weeks": draft.weeks,
+        "period_key": draft.period_key or "",
+        "due_at": _as_utc(draft.due_at).isoformat() if draft.due_at else None,
+        "auto_upload": bool(draft.auto_upload),
+        "upload_attempts": draft.upload_attempts or 0,
+        "source": draft.source or "",
         "status": draft.status,
         "remote_report_id": draft.remote_report_id,
         "error": draft.error,
@@ -304,13 +489,18 @@ def submit_draft(db: Session, draft: ReportDraft, *, trigger: str = "manual") ->
     if draft.status == "submitted":
         return {"status": "duplicate", "message": "该草稿已提交", "draft": draft_view(draft)}
 
+    draft.upload_attempts = (draft.upload_attempts or 0) + 1
+    draft.last_attempt_at = utcnow()
+    db.add(draft)
+    db.commit()
+
     execution = runtime.start_execution(
         db,
         account,
         kind="REPORT",
         subtype=draft.report_type,
         trigger=trigger,
-        target_date=draft.period_start or "",
+        target_date=draft.period_key or draft.period_start or "",
         message=f"提交{TYPE_LABELS.get(draft.report_type, '报告')}",
     )
     try:
@@ -320,7 +510,7 @@ def submit_draft(db: Session, draft: ReportDraft, *, trigger: str = "manual") ->
         day = dt.date.fromisoformat(draft.period_start) if draft.period_start else dt.date.today()
         weeks_label = draft.weeks
         if draft.report_type == "week" and not weeks_label:
-            weeks_label = _next_week_label(client, plan_id)
+            weeks_label = _next_week_label(db, account, client, plan_id)
         period = _request_period(day, draft.report_type, weeks_label)
 
         overrides: dict[str, Any] = {}
@@ -370,6 +560,12 @@ def submit_draft(db: Session, draft: ReportDraft, *, trigger: str = "manual") ->
             )
             return {"status": "success", "message": "报告已提交并确认", "draft": draft_view(draft)}
 
+        # "Accepted but unconfirmed" is a failure state, never left in the
+        # queue as pending: the queue must not blindly re-write the same report.
+        draft.status = "failed"
+        draft.error = "请求已被接受，但未在报告列表中确认，请手动核对"
+        db.add(draft)
+        db.commit()
         runtime.finish_execution(
             db, execution, status="submitted_unconfirmed",
             message="接口返回成功，但报告列表中未查到", account=account,
@@ -412,21 +608,97 @@ def _report_exists_today(
     return False
 
 
-def auto_reports_due(db: Session, account: Account, day: dt.date) -> list[dict[str, Any]]:
-    """Generate + submit the configured report types for today (scheduler use)."""
+# --------------------------------------------------------------- upload queue
+
+
+def active_types(account: Account) -> list[str]:
+    raw = [item.strip() for item in (account.report_types or "").split(",") if item.strip()]
+    return [item for item in raw if item in REPORT_FORM_TYPES]
+
+
+def _as_utc(value: dt.datetime) -> dt.datetime:
+    # SQLite returns naive datetimes even for timezone=True columns.
+    return value if value.tzinfo is not None else value.replace(tzinfo=dt.timezone.utc)
+
+
+def pending_drafts(
+    db: Session, account: Account, report_types: list[str] | None = None, *, include_failed: bool = False
+) -> list[ReportDraft]:
+    types = report_types if report_types is not None else active_types(account)
+    if not types:
+        return []
+    statuses = ["draft", "failed"] if include_failed else ["draft"]
+    return list(
+        db.scalars(
+            select(ReportDraft)
+            .where(ReportDraft.account_id == account.id)
+            .where(ReportDraft.report_type.in_(types))
+            .where(ReportDraft.status.in_(statuses))
+            .order_by(ReportDraft.due_at.is_(None), ReportDraft.due_at, ReportDraft.id)
+        ).all()
+    )
+
+
+def due_queue(db: Session, account: Account, now: dt.datetime | None = None) -> list[ReportDraft]:
+    """Drafts whose upload time arrived. Window-limited so history never storms."""
+    now = now or dt.datetime.now(get_settings().tz)
+    rows: list[ReportDraft] = []
+    for draft in pending_drafts(db, account):
+        if not draft.auto_upload or draft.due_at is None:
+            continue
+        age = now - _as_utc(draft.due_at)
+        if age < dt.timedelta(0):
+            continue
+        if age <= QUEUE_WINDOW or (draft.upload_attempts == 0 and age <= CATCHUP_WINDOW):
+            rows.append(draft)
+    return rows
+
+
+def run_due_queue(db: Session, account: Account, now: dt.datetime | None = None) -> dict[str, Any]:
+    """Scheduler entry: upload (auto mode) or remind once (manual mode).
+
+    Generation is *not* triggered here on purpose: drafts must already exist
+    (the daily cycle job and the wizard own generation).
+    """
+    now = now or dt.datetime.now(get_settings().tz)
+    mode = (account.report_mode or "manual").lower()
     results: list[dict[str, Any]] = []
-    for report_type in [item.strip() for item in (account.report_types or "").split(",") if item.strip()]:
-        if report_type not in REPORT_FORM_TYPES:
+    for draft in due_queue(db, account, now):
+        if mode == "auto":
+            results.append(submit_draft(db, draft, trigger="schedule"))
             continue
-        try:
-            client = _client(db, account)
-            plan_id = _plan_id(db, account, client)
-            if _report_exists_today(client, plan_id, report_type, day):
-                results.append({"report_type": report_type, "status": "duplicate", "message": "本周期已提交"})
-                continue
-        except (GxyError, ValueError) as exc:
-            results.append({"report_type": report_type, "status": "failed", "message": runtime.safe_error_message(exc)})
+        already_reminded = draft.last_attempt_at is not None
+        draft.last_attempt_at = utcnow()
+        db.add(draft)
+        db.commit()
+        if not already_reminded:
+            notify(
+                f"工学云 {account.label or account.phone} 报告待上传",
+                f"{draft.title}（{TYPE_LABELS.get(draft.report_type, '报告')}）已到上传时间，"
+                "当前为手动模式，请到报告中心一键上传。",
+                event="daily_summary",
+                account_notify=account.notify,
+            )
+        results.append({"report_type": draft.report_type, "status": "reminder", "draft": draft_view(draft)})
+    return {"mode": mode, "results": results}
+
+
+def upload_now(
+    db: Session,
+    account: Account,
+    report_types: list[str],
+    *,
+    include_overdue: bool = True,
+    trigger: str = "quick",
+) -> list[dict[str, Any]]:
+    """Quick buttons: submit the current period's drafts plus overdue/failed ones."""
+    now = dt.datetime.now(get_settings().tz)
+    today = now.date()
+    results: list[dict[str, Any]] = []
+    for draft in pending_drafts(db, account, report_types, include_failed=True):
+        current = draft.period_key == period_key_for(draft.report_type, today)
+        due_reached = draft.due_at is not None and _as_utc(draft.due_at) <= now
+        if not current and not (include_overdue and due_reached):
             continue
-        draft = build_draft(db, account, report_type=report_type, day=day, client=client)
-        results.append({"report_type": report_type, **submit_draft(db, draft, trigger="schedule")})
+        results.append(submit_draft(db, draft, trigger=trigger))
     return results

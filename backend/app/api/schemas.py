@@ -83,7 +83,11 @@ class ProfileIn(BaseModel):
 class AccountCreate(BaseModel):
     label: str = Field(default="", max_length=64)
     phone: str = Field(min_length=6, max_length=20)
-    password: str = Field(min_length=1, max_length=128)
+    password: str = Field(default="", max_length=128)
+    login_mode: Literal["android", "web", "token"] = "android"
+    manual_token: str = Field(default="", max_length=4096)
+    manual_user_id: str = Field(default="", max_length=64)
+    manual_role_key: str = Field(default="student", max_length=32)
     owner_id: int | None = None
     enabled: bool = True
     auto_clock_in: bool = False
@@ -98,12 +102,17 @@ class AccountCreate(BaseModel):
     evening_time: str = "18:00"
     weekdays: str = "1,2,3,4,5,6,7"
     calendar_enabled: bool = True
-    report_time: str = "21:00"
-    report_types: str = "day"
+    report_time: str = "18:30"
+    report_types: str = "day,week,month"
+    report_mode: Literal["auto", "manual"] = "manual"
+    report_week_day: str = "auto"
+    report_week_time: str = "17:30"
+    report_month_day: str = "auto"
+    report_month_time: str = "17:30"
     mirror_attendence_time: bool = True
     notify: dict[str, Any] = Field(default_factory=dict)
 
-    @field_validator("morning_time", "evening_time", "report_time")
+    @field_validator("morning_time", "evening_time", "report_time", "report_week_time", "report_month_time")
     @classmethod
     def _check_time(cls, value: str) -> str:
         try:
@@ -123,6 +132,28 @@ class AccountCreate(BaseModel):
                 raise ValueError("星期只能是 1-7")
         return ",".join(sorted(set(items), key=int))
 
+    @field_validator("report_week_day")
+    @classmethod
+    def _check_week_day(cls, value: str) -> str:
+        value = (value or "auto").strip()
+        if value != "auto" and value not in {"1", "2", "3", "4", "5", "6", "7"}:
+            raise ValueError("周报日只能是 auto 或 1-7")
+        return value
+
+    @field_validator("report_month_day")
+    @classmethod
+    def _check_month_day(cls, value: str) -> str:
+        value = (value or "auto").strip()
+        if value not in {"auto", "last"}:
+            try:
+                day_no = int(value)
+            except ValueError as exc:
+                raise ValueError("月报日只能是 auto / last / 1-31") from exc
+            if not 1 <= day_no <= 31:
+                raise ValueError("月报日只能是 auto / last / 1-31")
+            value = str(day_no)
+        return value
+
     @field_validator("report_types")
     @classmethod
     def _check_report_types(cls, value: str) -> str:
@@ -136,6 +167,10 @@ class AccountCreate(BaseModel):
 class AccountUpdate(BaseModel):
     label: str | None = None
     password: str | None = None
+    login_mode: Literal["android", "web", "token"] | None = None
+    manual_token: str | None = Field(default=None, max_length=4096)
+    manual_user_id: str | None = Field(default=None, max_length=64)
+    manual_role_key: str | None = Field(default=None, max_length=32)
     enabled: bool | None = None
     auto_clock_in: bool | None = None
     auto_reports: bool | None = None
@@ -151,10 +186,15 @@ class AccountUpdate(BaseModel):
     calendar_enabled: bool | None = None
     report_time: str | None = None
     report_types: str | None = None
+    report_mode: Literal["auto", "manual"] | None = None
+    report_week_day: str | None = None
+    report_week_time: str | None = None
+    report_month_day: str | None = None
+    report_month_time: str | None = None
     mirror_attendence_time: bool | None = None
     notify: dict[str, Any] | None = None
 
-    @field_validator("morning_time", "evening_time", "report_time")
+    @field_validator("morning_time", "evening_time", "report_time", "report_week_time", "report_month_time")
     @classmethod
     def _check_time(cls, value: str | None) -> str | None:
         if value is None:
@@ -177,6 +217,32 @@ class AccountUpdate(BaseModel):
             if item not in {"1", "2", "3", "4", "5", "6", "7"}:
                 raise ValueError("星期只能是 1-7")
         return ",".join(sorted(set(items), key=int))
+
+    @field_validator("report_week_day")
+    @classmethod
+    def _check_week_day(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        if value != "auto" and value not in {"1", "2", "3", "4", "5", "6", "7"}:
+            raise ValueError("周报日只能是 auto 或 1-7")
+        return value
+
+    @field_validator("report_month_day")
+    @classmethod
+    def _check_month_day(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        if value not in {"auto", "last"}:
+            try:
+                day_no = int(value)
+            except ValueError as exc:
+                raise ValueError("月报日只能是 auto / last / 1-31") from exc
+            if not 1 <= day_no <= 31:
+                raise ValueError("月报日只能是 auto / last / 1-31")
+            value = str(day_no)
+        return value
 
     @field_validator("report_types")
     @classmethod
@@ -209,6 +275,11 @@ class AccountOut(BaseModel):
     calendar_enabled: bool
     report_time: str
     report_types: str
+    report_mode: str
+    report_week_day: str
+    report_week_time: str
+    report_month_day: str
+    report_month_time: str
     mirror_attendence_time: bool
     has_session: bool
     session_updated_at: str | None
@@ -238,6 +309,30 @@ class ReportDraftRequest(BaseModel):
     day: str | None = Field(default=None, description="YYYY-MM-DD")
     notes: str = ""
     use_ai: bool = True
+
+
+class ReportCycleRequest(BaseModel):
+    """Run the generate pipeline (wizard steps map to ``step``)."""
+
+    month: str | None = Field(default=None, description="YYYY-MM，缺省为当月")
+    step: Literal["all", "plan", "weeks", "days"] = "all"
+    force: bool = False
+    use_ai: bool = True
+
+    @field_validator("month")
+    @classmethod
+    def _check_month(cls, value: str | None) -> str | None:
+        if value is None or value == "":
+            return None
+        dt.date.fromisoformat(f"{value}-01")
+        return value
+
+
+class ReportUploadNowRequest(BaseModel):
+    """Quick upload: pending drafts of a type that are due or current."""
+
+    type: Literal["day", "week", "month", "all"] = "all"
+    include_overdue: bool = True
 
 
 class PlanOutlineRequest(BaseModel):

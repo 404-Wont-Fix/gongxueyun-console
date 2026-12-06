@@ -99,6 +99,7 @@ def create_outline(
     start: dt.date,
     notes: str = "",
     use_ai: bool = True,
+    history: list[str] | None = None,
 ) -> ReportPlan:
     start_day, end_day = _range(kind, start)
     dates = working_days(start_day, end_day, account.weekdays)
@@ -118,6 +119,7 @@ def create_outline(
                 end_date=end_day.isoformat(),
                 dates=dates,
                 notes=notes,
+                history=history,
             )
         except ai.AIError as exc:
             logger.info("outline AI unavailable: %s", str(exc)[:120])
