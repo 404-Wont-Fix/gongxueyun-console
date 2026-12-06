@@ -321,3 +321,39 @@ def test_account_password_mode_requires_a_password(client, auth):
         json={"phone": "13900003333", "login_mode": "web", "location": {"address": "A"}},
     )
     assert bad.status_code == 400
+
+
+def test_form_preset_roundtrip_and_schema_probe(client, auth):
+    created = client.post(
+        "/api/accounts",
+        headers=auth,
+        json={"label": "表单测试", "phone": "13700000000", "password": "x"},
+    ).json()
+    account_id = created["id"]
+
+    # Presets are pure local state: save, read back, upsert.
+    saved = client.put(
+        f"/api/accounts/{account_id}/reports/form-presets/day",
+        headers=auth,
+        json={"values": {"q1": "b", "q2": ""}},
+    )
+    assert saved.status_code == 200
+    assert saved.json()["values"] == {"q1": "b"}
+
+    presets = client.get(f"/api/accounts/{account_id}/reports/form-presets", headers=auth).json()
+    assert presets["presets"] == {"day": {"q1": "b"}}
+
+    bad = client.put(
+        f"/api/accounts/{account_id}/reports/form-presets/yearly",
+        headers=auth,
+        json={"values": {}},
+    )
+    assert bad.status_code == 400
+
+    # The generation-time probe refuses without a stored session (no silent login).
+    probe = client.get(
+        f"/api/accounts/{account_id}/reports/form-schema?type=day", headers=auth
+    )
+    assert probe.status_code == 400
+
+    assert client.delete(f"/api/accounts/{account_id}", headers=auth).status_code == 200

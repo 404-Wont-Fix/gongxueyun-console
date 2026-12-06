@@ -213,6 +213,24 @@ class ReportDraft(Base):
     submitted_at: Mapped[dt.datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class ReportFormPreset(Base):
+    """User-preset answers for the school's dynamic report form (问卷/附加表单).
+
+    Keyed by field identity (fieldId → id → fieldName → title, see
+    ``services.reports.form_field_key``) so a preset survives template refreshes.
+    """
+
+    __tablename__ = "report_form_presets"
+    __table_args__ = (UniqueConstraint("account_id", "report_type", name="uq_form_preset_type"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    account_id: Mapped[int] = mapped_column(ForeignKey("accounts.id", ondelete="CASCADE"), index=True)
+    report_type: Mapped[str] = mapped_column(String(12), default="day")  # day | week | month | summary
+    values: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)  # field key -> preset answer
+    created_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[dt.datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
 class ReportPlan(Base):
     """A generated writing outline: one item per working day."""
 

@@ -237,3 +237,124 @@ def test_submit_unconfirmed_is_failure_not_pending(db, account, monkeypatch):
     # The queue must not keep it pending for another blind write.
     assert draft.status == "failed"
     assert reports.pending_drafts(db, account, ["day"]) == []
+
+
+# ------------------------------------------------------- school form presets
+
+
+class _FormFakeClient(_FakeClient):
+    """Fake client that serves a questionnaire template."""
+
+    def __init__(self, remote, form_fields=None):
+        super().__init__(remote)
+        self.form_fields = form_fields or []
+
+    def report_form(self, form_type, **kwargs):
+        return {"formFieldDtoList": [dict(item) for item in self.form_fields]}
+
+
+def test_form_field_key_and_options():
+    field = {
+        "fieldId": "f1",
+        "optionEntity": [
+            {"opt": "a", "optValue": "是"},
+            {"opt": "b", "optValue": "否"},
+        ],
+    }
+    assert reports.form_field_key(field) == "f1"
+    assert reports.form_field_options(field) == [
+        {"value": "a", "label": "是"},
+        {"value": "b", "label": "否"},
+    ]
+    # optionJson string fallback (APK keeps both forms)
+    assert reports.form_field_options({"optionJson": '[{"opt": "x", "optValue": "X"}]'}) == [
+        {"value": "x", "label": "X"}
+    ]
+    assert reports.form_field_options({"fieldName": "文本题"}) == []
+    assert reports.form_field_key({"title": "标题"}) == "标题"
+
+
+def test_fill_form_values_preset_then_first_option():
+    fields = [
+        {"fieldId": "q1", "optionEntity": [{"opt": "a"}, {"opt": "b"}], "value": ""},
+        {"fieldId": "q2", "optionEntity": [{"opt": "a"}, {"opt": "b"}], "value": ""},
+        {"fieldId": "q3", "value": ""},  # text field, no preset -> stays empty
+    ]
+    filled = reports.fill_form_values(fields, {"q2": "b"})
+    assert filled[0]["value"] == "a"  # choice without preset: first option
+    assert filled[1]["value"] == "b"  # preset wins
+    assert filled[2]["value"] == ""  # text without preset: left for the user
+    # Existing answers are never overwritten.
+    assert reports.fill_form_values([{"fieldId": "q1", "value": "c"}], {"q1": "a"})[0]["value"] == "c"
+
+
+def test_form_preset_roundtrip(db, account):
+    assert reports.form_preset_map(db, account) == {}
+    saved = reports.save_form_preset(db, account, "day", {"q1": "b", "q2": "  ", "q3": "文本"})
+    assert saved == {"q1": "b", "q3": "文本"}  # blank answers dropped
+    assert reports.form_preset_map(db, account) == {"day": {"q1": "b", "q3": "文本"}}
+    # upsert, not duplicate
+    reports.save_form_preset(db, account, "day", {"q1": "a"})
+    assert reports.form_preset_map(db, account) == {"day": {"q1": "a"}}
+    with pytest.raises(ValueError):
+        reports.save_form_preset(db, account, "yearly", {})
+
+
+def test_probe_form_template_merges_preset(db, account, monkeypatch):
+    account.session_enc = "session"
+    db.add(account)
+    db.commit()
+    reports.save_form_preset(db, account, "day", {"q1": "b"})
+    template = [
+        {"fieldId": "q1", "optionEntity": [{"opt": "a"}, {"opt": "b"}]},
+        {"fieldId": "q2", "optionEntity": [{"opt": "a"}, {"opt": "b"}]},
+    ]
+    monkeypatch.setattr(
+        reports, "_client", lambda db_, account_: _FormFakeClient([], template)
+    )
+    probe = reports.probe_form_template(db, account, "day")
+    assert probe["has_form"] is True
+    assert probe["fields"][0]["value"] == "b"  # preset applied
+    assert "value" not in probe["fields"][1] or not probe["fields"][1].get("value")
+    assert probe["options"]["q1"][0] == {"value": "a", "label": "a"}
+    assert probe["preset"] == {"q1": "b"}
+
+
+def test_probe_form_template_requires_session(db, account):
+    with pytest.raises(ValueError):
+        reports.probe_form_template(db, account, "day")
+    with pytest.raises(ValueError):
+        reports.probe_form_template(db, account, "bogus")
+
+
+def test_submit_sends_preset_filled_form(db, account, monkeypatch):
+    today = dt.datetime.now(get_settings().tz).date()
+    reports.save_form_preset(db, account, "day", {"q1": "b"})
+    draft = reports.build_draft(db, account, report_type="day", day=today, use_ai=False)
+    # Simulate an old draft generated before the form was fetched.
+    draft.form_fields = [
+        {"fieldId": "q1", "optionEntity": [{"opt": "a"}, {"opt": "b"}], "value": ""},
+        {"fieldId": "q2", "optionEntity": [{"opt": "a"}, {"opt": "b"}], "value": ""},
+    ]
+    db.add(draft)
+    db.commit()
+
+    captured = {}
+
+    class _Capture(_FormFakeClient):
+        def build_report(self, **kwargs):
+            captured.update(kwargs)
+            return {}
+
+    _patch_client = _Capture([{"title": draft.title, "reportType": "day", "reportId": "r1"}])
+    monkeypatch.setattr(reports, "_client", lambda db_, account_: _patch_client)
+    monkeypatch.setattr(reports, "_plan_id", lambda db_, account_, client: "p1")
+    monkeypatch.setattr(reports, "notify", lambda *args, **kwargs: None)
+
+    result = reports.submit_draft(db, draft)
+    assert result["status"] == "success"
+    sent = captured["form_fields"]
+    assert sent[0]["value"] == "b"  # preset applied at submit time
+    assert sent[1]["value"] == "a"  # choice default at submit time
+    db.refresh(draft)
+    assert draft.form_fields == sent  # record of what was actually sent

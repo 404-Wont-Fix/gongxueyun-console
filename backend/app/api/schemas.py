@@ -393,6 +393,12 @@ class ReportDraftUpdate(BaseModel):
     form_fields: list[dict[str, Any]] | None = None
 
 
+class ReportFormPresetIn(BaseModel):
+    """Preset answers for the school's questionnaire-style report form."""
+
+    values: dict[str, Any] = Field(default_factory=dict)
+
+
 class ExecutionOut(BaseModel):
     id: int
     account_id: int

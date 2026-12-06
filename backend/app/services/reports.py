@@ -16,8 +16,9 @@ Period semantics are taken from the newer repositories *and* the APK model:
 from __future__ import annotations
 
 import datetime as dt
+import json
 import logging
-from typing import Any
+from typing import Any, Mapping
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -25,7 +26,7 @@ from sqlalchemy.orm import Session
 from ..gxy.client import GxyClient
 from ..gxy.constants import REPORT_FORM_TYPES
 from ..gxy.errors import GxyError
-from ..models import Account, ReportDraft, utcnow
+from ..models import Account, ReportDraft, ReportFormPreset, utcnow
 from ..settings import get_settings
 from . import ai, holidays, plans, runtime
 from .notifier import notify
@@ -59,6 +60,143 @@ def remote_reports(db: Session, account: Account, report_type: str) -> list[dict
 def week_options(db: Session, account: Account) -> list[dict[str, Any]]:
     client = _client(db, account)
     return client.report_weeks()
+
+
+# ------------------------------------------------------- school form presets
+#
+# 学校可能把报告配置成问卷式（提交体必须携带已作答的 formFieldDtoList，否则
+# `practice/paper/v6/save` 直接 500 “学校设置了问卷式报告…”）。参考项目的做法
+# 是生成前先把问卷模板拉下来填好答案：27xk 盲填 "b"，lele050505 勾选第一项。
+# 本项目不盲填——生成日志时探测模板，有表单就让用户预设答案（按账号 + 报告
+# 类型保存），生成/提交时套用；选择题没预设时才兑底勾第一项。
+
+
+def form_field_key(field: Mapping[str, Any]) -> str:
+    """Stable identity of a form field across template refreshes."""
+    for key in ("fieldId", "id", "fieldName", "title", "name", "label"):
+        value = field.get(key)
+        if value is not None and str(value).strip():
+            return str(value)
+    return ""
+
+
+def form_field_options(field: Mapping[str, Any]) -> list[dict[str, str]]:
+    """Choice options of a form field: optionEntity first, optionJson fallback."""
+    raw = field.get("optionEntity")
+    if not isinstance(raw, list) or not raw:
+        text = field.get("optionJson")
+        if isinstance(text, str):
+            try:
+                raw = json.loads(text)
+            except ValueError:
+                raw = None
+        elif isinstance(text, list):
+            raw = text
+    options: list[dict[str, str]] = []
+    for item in raw or []:
+        if not isinstance(item, Mapping):
+            continue
+        opt = str(item.get("opt") or item.get("value") or item.get("label") or "").strip()
+        if not opt:
+            continue
+        label = str(item.get("optValue") or item.get("label") or item.get("value") or opt).strip()
+        options.append({"value": opt, "label": label})
+    return options
+
+
+def fill_form_values(
+    fields: list[dict[str, Any]], preset: Mapping[str, Any] | None = None
+) -> list[dict[str, Any]]:
+    """Apply preset answers, then default unanswered choices to the first option.
+
+    Text fields with no preset stay empty (visible to the user before submit);
+    choice fields default to their first option so a questionnaire-style school
+    never rejects the save — the 27xk/lele050505 behaviour, but only where the
+    template actually declares options.
+    """
+    preset = preset or {}
+    filled: list[dict[str, Any]] = []
+    for item in fields:
+        field = dict(item)
+        key = form_field_key(field)
+        value = str(field.get("value") or "").strip()
+        if not value and key and key in preset:
+            value = str(preset.get(key) or "").strip()
+        if not value:
+            options = form_field_options(field)
+            if options:
+                value = options[0]["value"]
+        field["value"] = value
+        filled.append(field)
+    return filled
+
+
+def form_preset_map(db: Session, account: Account) -> dict[str, dict[str, str]]:
+    """All saved presets: {report_type: {field key: value}}."""
+    rows = db.scalars(
+        select(ReportFormPreset).where(ReportFormPreset.account_id == account.id)
+    ).all()
+    return {
+        row.report_type: {str(k): str(v) for k, v in (row.values or {}).items() if str(v).strip()}
+        for row in rows
+    }
+
+
+def save_form_preset(
+    db: Session, account: Account, report_type: str, values: Mapping[str, Any]
+) -> dict[str, str]:
+    if report_type not in REPORT_FORM_TYPES:
+        raise ValueError("报告类型只能是 day/week/month/summary")
+    clean = {str(k): str(v) for k, v in (values or {}).items() if str(v).strip()}
+    row = db.scalar(
+        select(ReportFormPreset)
+        .where(ReportFormPreset.account_id == account.id)
+        .where(ReportFormPreset.report_type == report_type)
+    )
+    if row is None:
+        row = ReportFormPreset(account_id=account.id, report_type=report_type)
+    row.values = clean
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return clean
+
+
+def probe_form_template(db: Session, account: Account, report_type: str) -> dict[str, Any]:
+    """Fetch the school's form template for one report type (generation-time probe).
+
+    Returns ``{fields, options, preset, has_form}`` where ``fields`` is the raw
+    template with preset values applied (empty for un-preset fields). Raises
+    ``ValueError`` when the account has no session — probing must never trigger
+    a full login + captcha on its own.
+    """
+    if report_type not in REPORT_FORM_TYPES:
+        raise ValueError("报告类型只能是 day/week/month/summary")
+    if not account.session_enc:
+        raise ValueError("尚未登录，无法获取学校表单模板")
+    client = _client(db, account)
+    data = client.report_form(REPORT_FORM_TYPES[report_type])
+    raw = data.get("formFieldDtoList") if isinstance(data, dict) else None
+    template = [dict(item) for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
+    preset = form_preset_map(db, account).get(report_type, {})
+    fields: list[dict[str, Any]] = []
+    options: dict[str, list[dict[str, str]]] = {}
+    for item in template:
+        field = dict(item)
+        key = form_field_key(field)
+        opts = form_field_options(field)
+        if key and opts:
+            options[key] = opts
+        if key and key in preset and not str(field.get("value") or "").strip():
+            field["value"] = preset[key]
+        fields.append(field)
+    return {
+        "report_type": report_type,
+        "has_form": bool(fields),
+        "fields": fields,
+        "options": options,
+        "preset": preset,
+    }
 
 
 def week_bounds(day: dt.date) -> tuple[str, str]:
@@ -357,12 +495,18 @@ def build_draft(
             client = _client(db, account)
         plan_id = _plan_id(db, account, client)
         # Fetch the school's dynamic form so the draft can be reviewed/filled.
-        # We do not blindly fill values (27xk writes "b" into every field); an
-        # unfilled required field is visible to the user before submission.
+        # Preset answers (saved by the generate wizard) are applied here; choice
+        # fields without a preset default to their first option so a
+        # questionnaire-style school never rejects the save. Text fields stay
+        # empty for the user to review — 27xk writes "b" into every field, we
+        # don't blindly do that.
         data = client.report_form(REPORT_FORM_TYPES[report_type])
         raw_fields = data.get("formFieldDtoList") if isinstance(data, dict) else None
         if isinstance(raw_fields, list):
-            form_fields = [dict(item) for item in raw_fields if isinstance(item, dict)]
+            template = [dict(item) for item in raw_fields if isinstance(item, dict)]
+            form_fields = fill_form_values(
+                template, form_preset_map(db, account).get(report_type, {})
+            )
     except (GxyError, ValueError):
         form_fields = []
     if report_type == "week":
@@ -518,12 +662,20 @@ def submit_draft(db: Session, draft: ReportDraft, *, trigger: str = "manual") ->
         if job_id:
             overrides["jobId"] = job_id
 
+        # Re-fill right before the save: a draft may predate a preset, and a
+        # questionnaire-style school rejects saves with empty answers.
+        form_fields = fill_form_values(
+            [dict(item) for item in (draft.form_fields or []) if isinstance(item, dict)],
+            form_preset_map(db, account).get(draft.report_type, {}),
+        )
+        draft.form_fields = form_fields  # keep the record of what was actually sent
+
         payload = client.build_report(
             plan_id=plan_id,
             report_type=draft.report_type,
             title=draft.title,
             content=draft.content,
-            form_fields=draft.form_fields or [],
+            form_fields=form_fields,
             period=period,
             overrides=overrides,
         )

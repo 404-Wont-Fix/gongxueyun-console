@@ -185,6 +185,19 @@ export interface ReportSubmitResult {
   draft?: ReportDraft
 }
 
+export interface ReportFormFieldOption {
+  value: string
+  label: string
+}
+
+export interface ReportFormSchema {
+  report_type: string
+  has_form: boolean
+  fields: Array<Record<string, unknown>>
+  options: Record<string, ReportFormFieldOption[]>
+  preset: Record<string, string>
+}
+
 export interface ReportCycleStatus {
   month: string
   total: number
@@ -373,7 +386,7 @@ export const api = {
   drafts: (id: number) => request<ReportDraft[]>(`/accounts/${id}/drafts?limit=500`),
   createDraft: (id: number, body: { report_type: string; day?: string; notes?: string; use_ai?: boolean }) =>
     request<ReportDraft>(`/accounts/${id}/drafts`, { method: 'POST', body: JSON.stringify(body) }),
-  updateDraft: (id: number, body: { title?: string; content?: string }) =>
+  updateDraft: (id: number, body: { title?: string; content?: string; form_fields?: Array<Record<string, unknown>> }) =>
     request<ReportDraft>(`/drafts/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
   submitDraft: (id: number) =>
     request<{ status: string; message: string; draft: ReportDraft }>(`/drafts/${id}/submit`, { method: 'POST' }),
@@ -384,6 +397,15 @@ export const api = {
     body: { month?: string; step?: 'all' | 'plan' | 'weeks' | 'days'; force?: boolean; use_ai?: boolean },
   ) => request<ReportCycleResult>(`/accounts/${id}/reports/generate-cycle`, { method: 'POST', body: JSON.stringify(body) }),
   cycleStatus: (id: number) => request<ReportCycleStatus>(`/accounts/${id}/reports/cycle-status`),
+  reportFormSchema: (id: number, type: string) =>
+    request<ReportFormSchema>(`/accounts/${id}/reports/form-schema?type=${type}`),
+  formPresets: (id: number) =>
+    request<{ presets: Record<string, Record<string, string>> }>(`/accounts/${id}/reports/form-presets`),
+  saveFormPreset: (id: number, reportType: string, values: Record<string, string>) =>
+    request<{ report_type: string; values: Record<string, string> }>(
+      `/accounts/${id}/reports/form-presets/${reportType}`,
+      { method: 'PUT', body: JSON.stringify({ values }) },
+    ),
   uploadNow: (id: number, body: { type: 'day' | 'week' | 'month' | 'all'; include_overdue?: boolean }) =>
     request<{ results: ReportSubmitResult[] }>(`/accounts/${id}/reports/upload-now`, {
       method: 'POST',

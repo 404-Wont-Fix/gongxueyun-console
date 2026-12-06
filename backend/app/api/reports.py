@@ -12,7 +12,13 @@ from ..models import ReportDraft
 from ..services import report_pipeline, reports, runtime
 from ..settings import get_settings
 from .deps import CurrentUser, DbSession, account_for_user
-from .schemas import ReportCycleRequest, ReportDraftRequest, ReportDraftUpdate, ReportUploadNowRequest
+from .schemas import (
+    ReportCycleRequest,
+    ReportDraftRequest,
+    ReportDraftUpdate,
+    ReportFormPresetIn,
+    ReportUploadNowRequest,
+)
 
 router = APIRouter(tags=["reports"])
 
@@ -63,6 +69,45 @@ def list_weeks(account_id: int, user: CurrentUser, db: DbSession) -> dict:
         return {"weeks": reports.week_options(db, account)}
     except (GxyError, ValueError) as exc:
         raise HTTPException(400, runtime.safe_error_message(exc)) from exc
+
+
+@router.get("/accounts/{account_id}/reports/form-schema")
+def report_form_schema(
+    account_id: int,
+    user: CurrentUser,
+    db: DbSession,
+    type: str = Query(default="day"),
+) -> dict:
+    """Generation-time probe: the school's questionnaire template for one type.
+
+    Empty ``fields`` means no form is configured (plain report)."""
+    account = account_for_user(db, user, account_id)
+    try:
+        return reports.probe_form_template(db, account, type)
+    except (GxyError, ValueError) as exc:
+        raise HTTPException(400, runtime.safe_error_message(exc)) from exc
+
+
+@router.get("/accounts/{account_id}/reports/form-presets")
+def get_form_presets(account_id: int, user: CurrentUser, db: DbSession) -> dict:
+    account = account_for_user(db, user, account_id)
+    return {"presets": reports.form_preset_map(db, account)}
+
+
+@router.put("/accounts/{account_id}/reports/form-presets/{report_type}")
+def put_form_preset(
+    account_id: int,
+    report_type: str,
+    payload: ReportFormPresetIn,
+    user: CurrentUser,
+    db: DbSession,
+) -> dict:
+    account = account_for_user(db, user, account_id)
+    try:
+        values = reports.save_form_preset(db, account, report_type, payload.values)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"report_type": report_type, "values": values}
 
 
 @router.get("/accounts/{account_id}/drafts")

@@ -11,6 +11,8 @@ import {
   type ReportCycleResult,
   type ReportCycleStatus,
   type ReportDraft,
+  type ReportFormFieldOption,
+  type ReportFormSchema,
   type ReportSubmitResult,
   type WritingPlan,
 } from '../api'
@@ -226,28 +228,121 @@ const nextDue = computed(() => {
 
 /* --------------------------------------------------------------- wizard */
 const wizardOpen = ref(false)
-const wizardStep = ref<1 | 2 | 3>(1)
+const wizardStep = ref<1 | 2 | 3 | 4>(1)
 const wizardBusy = ref(false)
 const wizardForce = ref(false)
 const wizardResult = ref<ReportCycleResult | null>(null)
 
 const WIZARD_STEPS = [
-  { no: 1, label: '月度规划', desc: '整月主题与每日任务 + 月报草稿' },
-  { no: 2, label: '周报', desc: '按当月每个周生成周报草稿' },
-  { no: 3, label: '日报', desc: '按每天任务生成日报草稿' },
+  { no: 1, label: '表单预填', desc: '探测学校问卷式表单，预先填好答案' },
+  { no: 2, label: '月度规划', desc: '整月主题与每日任务 + 月报草稿' },
+  { no: 3, label: '周报', desc: '按当月每个周生成周报草稿' },
+  { no: 4, label: '日报', desc: '按每天任务生成日报草稿' },
 ] as const
+
+/* 表单预填（向导第 1 步）：按报告类型探测问卷模板，用户预设答案。 */
+const formProbing = ref(false)
+const formSaving = ref(false)
+const formSchemas = ref<Record<string, ReportFormSchema>>({})
+const formPresetDrafts = reactive<Record<string, Record<string, string>>>({})
+const FORM_TYPES: Array<{ value: 'day' | 'week' | 'month'; label: string }> = [
+  { value: 'day', label: '日报' },
+  { value: 'week', label: '周报' },
+  { value: 'month', label: '月报' },
+]
+
+function formFieldKey(field: Record<string, unknown>, index: number): string {
+  return fieldKeyOf(field, index)
+}
+
+function formFieldOptions(_type: string, field: Record<string, unknown>, _index: number): ReportFormFieldOption[] {
+  return fieldOptionsOf(field)
+}
+
+async function probeFormSchemas() {
+  if (!accountId.value || formProbing.value) return
+  formProbing.value = true
+  try {
+    const presets = await api
+      .formPresets(accountId.value)
+      .catch((): { presets: Record<string, Record<string, string>> } => ({ presets: {} }))
+    const entries = await Promise.all(
+      FORM_TYPES.map(async (item) => {
+        try {
+          return [item.value, await api.reportFormSchema(accountId.value, item.value)] as const
+        } catch {
+          return [item.value, null] as const
+        }
+      }),
+    )
+    const schemas: Record<string, ReportFormSchema> = {}
+    for (const [type, schema] of entries) {
+      if (schema) schemas[type] = schema
+    }
+    formSchemas.value = schemas
+    for (const item of FORM_TYPES) {
+      const schema = schemas[item.value]
+      const draft: Record<string, string> = {}
+      if (schema) {
+        schema.fields.forEach((field, index) => {
+          const key = formFieldKey(field, index)
+          draft[key] = String(field.value ?? schema.preset?.[key] ?? '')
+        })
+      }
+      for (const [key, value] of Object.entries(presets.presets[item.value] || {})) {
+        if (!(key in draft)) draft[key] = String(value)
+      }
+      formPresetDrafts[item.value] = draft
+    }
+  } catch (err) {
+    toast.error('表单探测失败', err instanceof Error ? err.message : '')
+  } finally {
+    formProbing.value = false
+  }
+}
+
+function formTypesWithFields(): Array<{ value: 'day' | 'week' | 'month'; label: string; schema: ReportFormSchema }> {
+  return FORM_TYPES.map((item) => ({ ...item, schema: formSchemas.value[item.value] })).filter(
+    (item) => item.schema?.has_form && item.schema.fields.length,
+  )
+}
+
+async function saveFormPresets(): Promise<boolean> {
+  if (!accountId.value) return true
+  formSaving.value = true
+  try {
+    for (const item of formTypesWithFields()) {
+      const values: Record<string, string> = {}
+      const draft = formPresetDrafts[item.value] || {}
+      for (const [key, value] of Object.entries(draft)) {
+        if (String(value).trim()) values[key] = String(value)
+      }
+      await api.saveFormPreset(accountId.value, item.value, values)
+    }
+    return true
+  } catch (err) {
+    toast.error('表单预设保存失败', err instanceof Error ? err.message : '')
+    return false
+  } finally {
+    formSaving.value = false
+  }
+}
 
 function openWizard() {
   wizardOpen.value = true
   wizardStep.value = 1
   wizardResult.value = null
   wizardForce.value = false
-  runWizardStep()
+  probeFormSchemas()
 }
 
 async function runWizardStep() {
   if (!accountId.value || wizardBusy.value) return
-  const step = wizardStep.value === 1 ? 'plan' : wizardStep.value === 2 ? 'weeks' : 'days'
+  if (wizardStep.value === 1) {
+    probeFormSchemas()
+    return
+  }
+  const step = wizardStep.value === 2 ? 'plan' : wizardStep.value === 3 ? 'weeks' : 'days'
   wizardBusy.value = true
   try {
     wizardResult.value = await api.generateCycle(accountId.value, {
@@ -264,8 +359,15 @@ async function runWizardStep() {
   }
 }
 
-function wizardNext() {
-  if (wizardStep.value < 3) {
+async function wizardNext() {
+  if (wizardStep.value === 1) {
+    const ok = await saveFormPresets()
+    if (!ok) return
+    wizardStep.value = 2
+    runWizardStep()
+    return
+  }
+  if (wizardStep.value < 4) {
     wizardStep.value += 1
     runWizardStep()
   } else {
@@ -448,6 +550,7 @@ async function saveDraft() {
     const updated = await api.updateDraft(editing.value.id, {
       title: editForm.title,
       content: editForm.content,
+      form_fields: editing.value.form_fields,
     })
     const index = drafts.value.findIndex((item) => item.id === updated.id)
     if (index >= 0) drafts.value[index] = updated
@@ -635,6 +738,39 @@ async function generate() {
 
 function fieldLabel(field: Record<string, unknown>): string {
   return String(field.fieldName || field.fieldLabel || field.title || field.name || field.label || field.id || '字段')
+}
+
+function fieldKeyOf(field: Record<string, unknown>, index: number): string {
+  for (const key of ['fieldId', 'id', 'fieldName', 'title', 'name', 'label']) {
+    const value = field[key]
+    if (value !== undefined && value !== null && String(value).trim()) return String(value)
+  }
+  return `#${index}`
+}
+
+function fieldOptionsOf(field: Record<string, unknown>): ReportFormFieldOption[] {
+  let raw: unknown = field.optionEntity
+  if (!Array.isArray(raw) || !raw.length) {
+    const text = field.optionJson
+    if (typeof text === 'string') {
+      try {
+        raw = JSON.parse(text)
+      } catch {
+        raw = null
+      }
+    } else if (Array.isArray(text)) {
+      raw = text
+    }
+  }
+  const options: ReportFormFieldOption[] = []
+  for (const item of Array.isArray(raw) ? raw : []) {
+    if (!item || typeof item !== 'object') continue
+    const record = item as Record<string, unknown>
+    const value = String(record.opt ?? record.value ?? record.label ?? '').trim()
+    if (!value) continue
+    options.push({ value, label: String(record.optValue ?? record.label ?? record.value ?? value).trim() })
+  }
+  return options
 }
 
 function itemStatus(item: PlanItem): { label: string; tone: string } {
@@ -964,7 +1100,7 @@ onMounted(async () => {
     <ModalShell
       :open="wizardOpen"
       title="报告生成向导"
-      subtitle="一层一层执行：月度规划 → 周报 → 日报，每步确认后再进下一步"
+      subtitle="一层一层执行：表单预填 → 月度规划 → 周报 → 日报，每步确认后再进下一步"
       wide
       @close="wizardOpen = false"
     >
@@ -984,36 +1120,93 @@ onMounted(async () => {
       </div>
 
       <div class="wizard-body">
-        <div v-if="wizardBusy" class="row" style="gap: 8px; align-items: center">
-          <span class="spin"><AppIcon name="refresh" :size="16" /></span>
-          <span>正在生成，请稍候…</span>
-        </div>
-        <template v-else-if="wizardResult">
+        <!-- 第 1 步：表单预填 -->
+        <template v-if="wizardStep === 1">
           <p class="tiny muted">
-            周期 {{ wizardResult.month }} · 新生成 {{ wizardResult.generated.length }} · 已存在
-            {{ wizardResult.reused.length }} · 已上传锁定 {{ wizardResult.locked.length }}
+            生成前先探测学校表单：问卷式报告若不带答案，提交会被500 拒绝（“学校设置了问卷式报告…”）。
+            这里预设的答案会自动套用到本账号生成的每篇报告；选择题没预设时默认勾第一项。
           </p>
-          <div v-if="wizardResult.plan" class="wizard-plan">
-            <strong>{{ wizardResult.plan.plan.title }}</strong>
-            <span class="badge" :class="wizardResult.plan.plan.source === 'ai' ? 'success' : 'muted'">
-              {{ wizardResult.plan.plan.source === 'ai' ? 'AI 大纲' : '模板大纲' }}
-            </span>
-            <span class="tiny muted">{{ wizardResult.plan.plan.items.length }} 个工作日</span>
+          <div v-if="formProbing" class="row" style="gap: 8px; align-items: center">
+            <span class="spin"><AppIcon name="refresh" :size="16" /></span>
+            <span>正在探测各类型表单…</span>
           </div>
-          <div class="wizard-items">
-            <div v-for="draft in wizardResult.generated" :key="draft.id" class="wizard-item">
-              <span class="badge" :class="draft.report_type === 'day' ? 'info' : draft.report_type === 'week' ? 'warning' : 'success'">
-                {{ REPORT_LABEL[draft.report_type] }}
-              </span>
-              <strong class="ellipsis" style="flex: 1">{{ draft.title }}</strong>
-              <span class="tiny muted ellipsis" style="max-width: 46%">{{ draft.content.slice(0, 60) }}</span>
+          <template v-else>
+            <div v-if="!formTypesWithFields().length" class="wizard-plan">
+              <strong>未检测到问卷式表单</strong>
+              <span class="tiny muted">本账号的日报 / 周报 / 月报都是纯文本报告，无需预填，直接下一步。</span>
             </div>
-            <p v-if="!wizardResult.generated.length" class="tiny muted">本步没有需要新生成的报告（都已存在或已上传）。</p>
+            <div v-for="item in formTypesWithFields()" :key="item.value" class="form-fields">
+              <div class="row" style="gap: 8px">
+                <AppIcon name="info" :size="15" />
+                <strong style="font-size: 13px">{{ item.label }} · 学校附加表单</strong>
+                <span class="badge warning">{{ item.schema.fields.length }} 项</span>
+              </div>
+              <div class="stack" style="gap: 8px">
+                <div
+                  v-for="(field, index) in item.schema.fields"
+                  :key="formFieldKey(field, index)"
+                  class="form-field-row"
+                >
+                  <label>{{ fieldLabel(field) }}</label>
+                  <select
+                    v-if="formFieldOptions(item.value, field, index).length"
+                    v-model="formPresetDrafts[item.value][formFieldKey(field, index)]"
+                    class="input"
+                  >
+                    <option value="">（默认第一项）</option>
+                    <option
+                      v-for="opt in formFieldOptions(item.value, field, index)"
+                      :key="opt.value"
+                      :value="opt.value"
+                    >
+                      {{ opt.label }}
+                    </option>
+                  </select>
+                  <input
+                    v-else
+                    v-model="formPresetDrafts[item.value][formFieldKey(field, index)]"
+                    class="input"
+                    placeholder="预设答案（可留空，提交前在草稿里填）"
+                  />
+                </div>
+              </div>
+            </div>
+          </template>
+        </template>
+
+        <!-- 第 2-4 步：生成 -->
+        <template v-else>
+          <div v-if="wizardBusy" class="row" style="gap: 8px; align-items: center">
+            <span class="spin"><AppIcon name="refresh" :size="16" /></span>
+            <span>正在生成，请稍候…</span>
           </div>
+          <template v-else-if="wizardResult">
+            <p class="tiny muted">
+              周期 {{ wizardResult.month }} · 新生成 {{ wizardResult.generated.length }} · 已存在
+              {{ wizardResult.reused.length }} · 已上传锁定 {{ wizardResult.locked.length }}
+            </p>
+            <div v-if="wizardResult.plan" class="wizard-plan">
+              <strong>{{ wizardResult.plan.plan.title }}</strong>
+              <span class="badge" :class="wizardResult.plan.plan.source === 'ai' ? 'success' : 'muted'">
+                {{ wizardResult.plan.plan.source === 'ai' ? 'AI 大纲' : '模板大纲' }}
+              </span>
+              <span class="tiny muted">{{ wizardResult.plan.plan.items.length }} 个工作日</span>
+            </div>
+            <div class="wizard-items">
+              <div v-for="draft in wizardResult.generated" :key="draft.id" class="wizard-item">
+                <span class="badge" :class="draft.report_type === 'day' ? 'info' : draft.report_type === 'week' ? 'warning' : 'success'">
+                  {{ REPORT_LABEL[draft.report_type] }}
+                </span>
+                <strong class="ellipsis" style="flex: 1">{{ draft.title }}</strong>
+                <span class="tiny muted ellipsis" style="max-width: 46%">{{ draft.content.slice(0, 60) }}</span>
+              </div>
+              <p v-if="!wizardResult.generated.length" class="tiny muted">本步没有需要新生成的报告（都已存在或已上传）。</p>
+            </div>
+          </template>
         </template>
       </div>
 
-      <label class="check-row">
+      <label v-if="wizardStep > 1" class="check-row">
         <input v-model="wizardForce" type="checkbox" />
         <div>
           <strong>重新生成已有草稿</strong>
@@ -1023,11 +1216,12 @@ onMounted(async () => {
 
       <template #footer>
         <button class="btn btn-ghost" :disabled="wizardStep === 1 || wizardBusy" @click="wizardStep -= 1">上一步</button>
-        <button class="btn" :disabled="wizardBusy" @click="runWizardStep">
-          <AppIcon name="refresh" :size="15" />重新执行本步
+        <button class="btn" :disabled="wizardBusy || formProbing" @click="runWizardStep">
+          <AppIcon name="refresh" :size="15" />{{ wizardStep === 1 ? '重新探测表单' : '重新执行本步' }}
         </button>
-        <button class="btn btn-primary" :disabled="wizardBusy" @click="wizardNext">
-          {{ wizardStep < 3 ? '确认，下一步' : '完成生成' }}
+        <button class="btn btn-primary" :disabled="wizardBusy || formProbing || formSaving" @click="wizardNext">
+          <span v-if="formSaving" class="spin"><AppIcon name="refresh" :size="15" /></span>
+          {{ wizardStep < 4 ? (wizardStep === 1 ? '保存预设，下一步' : '确认，下一步') : '完成生成' }}
         </button>
       </template>
     </ModalShell>
@@ -1145,11 +1339,15 @@ onMounted(async () => {
           <strong style="font-size: 13px">学校附加表单</strong>
           <span class="badge warning">需填写</span>
         </div>
-        <p class="tiny muted">这些字段来自 practice/paper/v2/info，提交时会原样带上。留空可能被学校端拒绝。</p>
+        <p class="tiny muted">这些字段来自 practice/paper/v2/info，提交时会原样带上。选择题没选时默认勾第一项，文本题留空可能被学校端拒绝。</p>
         <div class="stack" style="gap: 8px">
-          <div v-for="(field, index) in editing.form_fields" :key="index" class="form-field-row">
+          <div v-for="(field, index) in editing.form_fields" :key="fieldKeyOf(field, index)" class="form-field-row">
             <label>{{ fieldLabel(field) }}</label>
-            <input v-model="field.value" class="input" placeholder="填写该项" />
+            <select v-if="fieldOptionsOf(field).length" v-model="field.value" class="input">
+              <option value="">（默认第一项）</option>
+              <option v-for="opt in fieldOptionsOf(field)" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
+            </select>
+            <input v-else v-model="field.value" class="input" placeholder="填写该项" />
           </div>
         </div>
       </div>
