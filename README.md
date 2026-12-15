@@ -232,33 +232,11 @@ playwright-cli run-code --filename=frontend/tests/calendar.browser.js
 
 工学云协议没有公开文档，它只能靠逆向得来；而逆向里最硬的骨头——字段集、签名顺序、加密密钥、滑块验证码怎么算、302/303/304 到底各是什么意思、支付宝验证怎么走——**前人早就啃完了**，并且大方地把结论公开在 GitHub 上。我们做的只是把散落在二十来个仓库里的结论对齐、交叉验证，再整理成一个能自托管的管理台。
 
-**没有这些公开的仓库，就没有这个项目。** 以下项目按“我们从它这里学到什么”整理，全部是开发期间下载到本地研读的参考实现（`repos/` 位于开发阶段的外部研究目录，**不是本仓库文件，本仓库不分发这些副本**）。
+**没有这些公开的仓库，就没有这个项目。**
 
-### 直接贡献了实现思路
+开发期间我们研读了 GitHub 上若干工学云 / 蘑菇丁自动打卡的开源实现（Python、Node.js、Go、Java、PHP 都有）：字段集与签名顺序、加密与验证码、302/303/304 的分支语义，基本都是从这些仓库学来的。它们大多停留在旧协议或已停止维护，出于对作者的尊重并且防止出现阎王点兵的情况这里不逐个列出仓库名——感兴趣的读者在 GitHub 搜索“工学云 打卡”“蘑菇丁 签到”即可自行找到（研读用的副本只存在于开发阶段，本仓库不分发）。
 
-| 项目 | 我们从它这里学到什么 |
-| --- | --- |
-| [tangqingfeng7/AutoCheck-in-GongXueYun](https://github.com/tangqingfeng7/AutoCheck-in-GongXueYun) | 302/303/304 三分支的正确语义、验证会话表结构、**只续提一次**、必须回查考勤记录才算成功、`createAxdjk`/`queryAxdj` 配对、`ds.alipay.com` 中转链接与二维码 |
-| [27xk/gongxueyun](https://github.com/27xk/gongxueyun) | 54 键考勤载荷与签名顺序、登记号格式校验、`build_alipay_open_urls` 的回跳页设计、字段容错与预授权设计 |
-| [Huee1213/EngineeringCloudScript](https://github.com/Huee1213/EngineeringCloudScript) | **`loginType=web`**：网页端登录形态（6 字段 + `slider-` 前缀 uuid），本项目“不挤掉手机登录”的思路直接来自它 |
-| [kaka-niu/gongxueyunClockIn](https://github.com/kaka-niu/gongxueyunClockIn) | 打卡 v6 与 v5 回退、`appUuid` 复用、点选验证码处理、桌面 GUI 形态 |
-| [JiangRTTTR/gongxueyun-auto-punch-in-out](https://github.com/JiangRTTTR/gongxueyun-auto-punch-in-out) | 接口文档较完整、记录核对入口、“成功静默 + 失败告警”的通知策略 |
-| [Rensr0/AutoMoGuDingCheckIn](https://github.com/Rensr0/AutoMoGuDingCheckIn) | 打卡 v5、报告 v6、302 分支处理 |
-| [2004GIF/Auto-GongXueYun](https://github.com/2004GIF/Auto-GongXueYun) · [XuanRanDev/Auto-GongXueYun-2](https://github.com/XuanRanDev/Auto-GongXueYun-2) | `keepLogin`——直接复用抓来的 token、不调登录接口，因此不会挤掉手机会话（两者 `main.py` 完全相同） |
-| [maserpoassr/automoguding-saas](https://github.com/maserpoassr/automoguding-saas) | 完整 SaaS 部署形态（FastAPI + Vue + SQLite）；本机界面预览 `local_preview/` 即来自它 |
-| [4444TENSEI/GongXueYunPass](https://github.com/4444TENSEI/GongXueYunPass) | 登录 v6、并发打卡、PushPlus 推送（仓库已归档，作者已声明失效） |
-| [github123666/gonxueyun](https://github.com/github123666/gonxueyun) | AES PKCS5 实现与 v2 接口链路 |
-| [yunigongshang/GS_GongXueYun](https://github.com/yunigongshang/GS_GongXueYun) | 计划查询的简化写法（`{"state": ""}`）、云端函数部署思路（作者已停止维护） |
-| [YingxiaQwQ/Auto-Moguding](https://github.com/YingxiaQwQ/Auto-Moguding) | Node.js 实现，从另一个语言侧面印证了协议细节 |
-| [Hor-CN/Vite-Moguding-SDK](https://github.com/Hor-CN/Vite-Moguding-SDK) | 前端 SDK 封装方式与可选的 `loginType` 参数 |
-| [mirai-MIC/BronyaBot](https://github.com/mirai-MIC/BronyaBot) | Go 实现与协议数据结构定义、AI 接入 |
-| [lucas-core/moguding](https://github.com/lucas-core/moguding) | Java/Spring Boot + Quartz 调度架构、接口常量总表 |
-| [naichaduoyibei/moguding-solution](https://github.com/naichaduoyibei/moguding-solution) | Laravel/PHP 实现与 Server酱推送 |
-| [pys0126/moguding-py](https://github.com/pys0126/moguding-py) | 单文件 Python 实现与代理池思路 |
-| [1611973225/AutoMoGuDingCheckIn](https://github.com/1611973225/AutoMoGuDingCheckIn) | 登录 v5、带图打卡 |
-| [xc4567132/CATKA-](https://github.com/xc4567132/CATKA-) | 仅宣传页、无可运行源码；列入说明，未从中取用任何实现 |
-
-上表是**交叉验证的起点，不是照搬清单**。多数仓库停留在旧协议或已停止维护，本项目对每一处实现都回到 APK 逆向证据与真实账号实测去核对；出现分歧时以实测为准，不以任何单一仓库为准。
+这些仓库是**交叉验证的起点，不是照搬清单**。本项目对每一处实现都回到 APK 逆向证据与真实账号实测去核对；出现分歧时以实测为准，不以任何单一仓库为准。
 
 ### 逆向与协议分析
 
